@@ -1,0 +1,44 @@
+[package]
+name = "firstlight"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Client for a Hyperliquid mempool stream server: one TLS connection, resumable and gap-aware, optional server-side filters and per-action records with signer verification; writes frames, bundles, JSON or msgpack to files, stdout or a Unix socket"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/HypervisorLabs/firstlight"
+homepage = "https://github.com/HypervisorLabs/firstlight"
+readme = "README.md"
+keywords = ["hyperliquid", "mempool", "client"]
+categories = ["command-line-utilities", "cryptography::cryptocurrencies"]
+# Not on crates.io: releases are static binaries with checksums (README).
+publish = false
+
+# A single-package workspace: the package is the repository root.
+[workspace]
+
+# Every dependency is pure Rust except ring's C/assembly (built by the host C
+# compiler, also for the static musl target). tests/dependency_allowlist.rs
+# fails if this list grows without review.
+#   rustls + ring    TLS 1.3 and the pinned-certificate check
+#   webpki-roots     the Mozilla root set, compiled in (CA mode needs nothing
+#                    installed on the host)
+#   serde_json       control messages and JSON output
+#   lz4_flex         undoes the stream's documented LZ4 payload compression
+#                    (`--format bundles`)
+#   tiny-keccak, k256  signer verification of per-action records (keccak256,
+#                    EIP-712, secp256k1 public-key recovery)
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+serde_json = "1"
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode"] }
+tiny-keccak = { version = "2.0", features = ["keccak"] }
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "arithmetic"] }
+webpki-roots = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

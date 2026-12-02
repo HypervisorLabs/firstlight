@@ -1,0 +1,2862 @@
+//! Firstlight: a client for a Hyperliquid mempool stream server
+//! (protocol v2 / v3 / v4, "mpx1" binary frames).
+//!
+//! Connects to the server over TLS 1.3 (the server certificate is checked
+//! against public CAs for the `--server` hostname, or the CAs of a
+//! `--ca-file`, or pinned by its SHA-256 with `--fingerprint`), authenticates
+//! with an API key, and receives one binary frame per unique mempool
+//! transaction bundle: a 64-byte header (seq, server receive time, server send
+//! time, bundle hash) and the bundle. It checks that seqs are contiguous,
+//! resumes after any disconnect from the last seq it wrote, and writes:
+//!
+//! * `--format frames` (default): each frame exactly as received, appended to
+//!   `<out>/frames/<YYYYMMDD>/<H>` (UTC hour of the server receive time);
+//! * `--format bundles`: the same header, then the bundle uncompressed
+//!   (`<out>/bundles/...`), so a reader never needs LZ4;
+//! * `--format json` / `msgpack` (with `--per-action`): one JSON line /
+//!   msgpack message per signed action, its signer verified here;
+//! * `--unix PATH`: additionally, every record to each local consumer
+//!   connected to a Unix socket (best effort: a consumer that falls behind is
+//!   dropped; disk is the durable copy);
+//! * `--stdout`: records to stdout instead of files.
+//!
+//! Server-side filters: `--assets` / `--kinds` (protocol v3: only bundles with
+//! a signed action of a named type on a named asset; seqs then skip what the
+//! filter dropped, which is never a loss); `--actions` (v4: per bundle, only
+//! its matching signed actions as the network carried them); `--per-action`
+//! (v4: one record per matching signed action, already in the form its
+//! signer hashed, verified by the `peraction` module). `--server2` reads a
+//! second server at the same time; the first copy of each bundle (by its
+//! header hash, or of each action by (hash, index)) wins, and the status line
+//! reports each path's win share and how late its losing copies were.
+//!
+//! Gaps are never silent. A seq gap the server announces (`gap`) and an
+//! upstream outage (`upstream down` / `up`: the server's own relay session
+//! dropped, so the seq stream stayed contiguous but txs the relay saw
+//! meanwhile were never received) are logged, counted in the status line and
+//! `--stats-file`, appended to `<out>/gaps.ndjson`, and forwarded as the
+//! server's control frame to `--unix` consumers and `--stdout`.
+//!
+//! The record layout is the server's (see README.md "Frame format"). This
+//! program carries no Hyperliquid networking or wire decoding: a bundle is
+//! opaque bytes here.
+
+mod peraction;
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Spoken without a filter (any v1 or v1.1 server).
+const PROTO: u32 = 2;
+/// Spoken with `--assets` / `--kinds` (a v1.1 server).
+const PROTO_FILTER: u32 = 3;
+/// Spoken with `--actions` (per-action records).
+const PROTO_ACTIONS: u32 = 4;
+const FORMAT: &str = "mpx1";
+/// Output flag bit set by THIS client (never by the server) on a record the
+/// second path delivered first (`--server2`).
+const F_PATH2: u8 = 0x04;
+/// Two paths: how long a hash is remembered to drop the later copy, and when
+/// a bundle seen on one path only is counted as such.
+const SEEN_KEEP: Duration = Duration::from_secs(600);
+const SEEN_MAX: usize = 400_000;
+const PAIR_WAIT: Duration = Duration::from_secs(2);
+/// Per-action: a checkpoint waits at most this long for a bundle's last
+/// record (a session stuck mid-bundle must not stop the other path's)
+const PARTIAL_HOLD: Duration = Duration::from_secs(5);
+const STATE_FILE: &str = ".firstlight.state";
+const LOCK_FILE: &str = ".firstlight.lock";
+/// Gap events (announced seq gaps, upstream outages), one JSON per line.
+const GAPS_FILE: &str = "gaps.ndjson";
+/// Never reconnect sooner than this after any disconnect (no connect/shed
+/// hot loop), whatever the server says.
+const RETRY_FLOOR: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+/// Largest frame accepted from the server (a sanity bound, not a policy: the
+/// server's own record cap is 4 MiB by default).
+const MAX_FRAME: usize = 64 << 20;
+/// Restart seeding reads at most the last this-many bytes of a json /
+/// msgpack hour file.
+const SEED_TAIL: u64 = 32 << 20;
+
+// frame layout (README "Frame format")
+const T_TX: u8 = 0x01;
+const T_CTL: u8 = 0x02;
+/// v4 per-action record: the TX header, then `[u16 total][entries]` (README)
+const T_ACTS: u8 = 0x03;
+/// one signed action per record (`--per-action`; `peraction`)
+const T_ACT: u8 = peraction::T_ACT;
+/// dedup key index of a whole-bundle record (TX / ACTS)
+const WHOLE: u32 = u32::MAX;
+/// (bundle hash, action index | WHOLE)
+type Key = ([u8; 32], u32);
+const F_LZ4: u8 = 0x02;
+const TX_HDR: usize = 64;
+const CTL_HDR: usize = 8;
+
+const USAGE: &str = "\
+firstlight — receive the mempool stream (protocol v2/v3/v4, binary frames)
+
+USAGE: firstlight [OPTIONS]
+
+  --server HOST:PORT     server address                 (env FIRSTLIGHT_SERVER)
+  --fingerprint HEX[,HEX] pin the server cert by its SHA-256, 64 hex; several
+                         (comma-separated) are accepted during a certificate rotation
+                         (env FIRSTLIGHT_FINGERPRINT). Without it the certificate must be
+                         valid for HOST under a public CA (built-in Mozilla roots)
+  --ca-file PATH         without --fingerprint: trust only the CA certificates in this
+                         PEM file instead of the built-in roots (env FIRSTLIGHT_CA_FILE;
+                         applies to every path that is not pinned)
+  --key-file PATH        file holding the API key       (env FIRSTLIGHT_KEY_FILE)
+                         (or env FIRSTLIGHT_KEY with the key itself)
+  --server2 HOST:PORT    a second server: read both, keep the first copy of
+                         each bundle (env FIRSTLIGHT_SERVER2); with
+  --fingerprint2 HEX     its pin (default: --fingerprint, else CA-checked) (env FIRSTLIGHT_FINGERPRINT2)
+  --key-file2 PATH       its key (default: the same key)   (env FIRSTLIGHT_KEY_FILE2 / FIRSTLIGHT_KEY2)
+  --assets N[,N]         only bundles with an action on these asset ids (protocol v3)
+  --kinds K[,K]          ... of these action types (order, cancel, cancelByCloid,
+                         modify, batchModify, twapOrder, twapCancel, ... ; protocol v3)
+  --actions              per-action records: only the matching signed actions of each
+                         bundle (protocol v4; with --assets/--kinds); a bundle the server
+                         cannot cut small comes whole (README)
+  --per-action           ONE record per matching signed action, in its signed form, each
+                         signer verified here (protocol v4; with --assets/--kinds; README)
+  --no-verify            with --per-action: do not verify signers
+  --out DIR              output directory               (env FIRSTLIGHT_OUT)
+  --format F             frames (default) | bundles | json | msgpack (json/msgpack: with
+                         --per-action, one JSON line / msgpack message per action, signer included)
+  --unix PATH            also serve every record to local consumers on this Unix socket
+  --stdout               write records to stdout instead of files
+  --trace PATH           append one TSV line per record copy (seq, flags, actions, bytes,
+                         rx_ns, tx_ns, recv_ns, hash, path, first) for latency analysis
+  --status-secs N        status line interval on stderr (default 10)
+  --stats-file PATH      also append each status as one JSON line here
+  --max-secs N           exit after N seconds (testing)
+  -h, --help / -V, --version
+
+Every FIRSTLIGHT_* variable is also read under its older HLML_* name
+(FIRSTLIGHT_* wins when both are set).
+";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Format {
+    Frames,
+    Bundles,
+    /// `--per-action`: one JSON line per record (`peraction::json_line`)
+    Json,
+    /// `--per-action`: one `[u32 BE len][msgpack map]` per record
+    Msgpack,
+}
+
+/// One server to read from.
+struct PathCfg {
+    server: String,
+    /// pinned leaf-certificate SHA-256s; empty = verify against CAs
+    /// (`--ca-file`, else the built-in Mozilla roots) for the server's hostname
+    fingerprints: Vec<[u8; 32]>,
+    key: String,
+}
+
+struct Opts {
+    /// random per process: lets the server keep a displaced client off the key
+    instance: String,
+    /// one or two (`--server2`)
+    paths: Vec<PathCfg>,
+    /// the v3 `filter` object, if `--assets` / `--kinds` were given
+    filter: Option<serde_json::Value>,
+    /// `--per-action` (filter mode "per_action")
+    per_action: bool,
+    /// verify each per-action record's signer (default; `--no-verify`)
+    verify: bool,
+    /// CA mode (no pin): the roots to trust instead of the built-in ones
+    ca_file: Option<PathBuf>,
+    out: Option<PathBuf>,
+    format: Format,
+    unix: Option<PathBuf>,
+    stdout: bool,
+    trace: Option<PathBuf>,
+    status_secs: u64,
+    stats_file: Option<PathBuf>,
+    max_secs: Option<u64>,
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("firstlight: {msg}\n\n{USAGE}");
+    std::process::exit(2)
+}
+
+fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    let s: String = s.chars().filter(|c| *c != ':').collect();
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// One or more pins, comma-separated (a certificate rotation publishes the
+/// new pin first, then switches the cert, with no flag day).
+fn parse_fingerprints(s: &str) -> Option<Vec<[u8; 32]>> {
+    let v: Option<Vec<[u8; 32]>> = s.split(',').map(|x| parse_hex32(x.trim())).collect();
+    v.filter(|v| !v.is_empty() && v.len() <= 8)
+}
+
+/// `--assets 0,5` / `--kinds order,modify` [`--actions`] -> the v3/v4 filter object.
+#[cfg(test)]
+fn parse_filter(assets: Option<&str>, kinds: Option<&str>, actions: bool) -> Result<Option<serde_json::Value>, String> {
+    parse_filter_mode(assets, kinds, if actions { "actions" } else { "bundle" })
+}
+
+/// The filter object for `mode` ("bundle", "actions" or "per_action").
+fn parse_filter_mode(assets: Option<&str>, kinds: Option<&str>, mode: &str) -> Result<Option<serde_json::Value>, String> {
+    if assets.is_none() && kinds.is_none() {
+        if mode != "bundle" {
+            let flag = if mode == "actions" { "--actions" } else { "--per-action" };
+            return Err(format!("{flag} needs --assets and/or --kinds (per-action records of everything are larger than bundles)"));
+        }
+        return Ok(None);
+    }
+    let mut f = serde_json::json!({"mode": mode});
+    if let Some(a) = assets {
+        let v: Result<Vec<u32>, _> = a.split(',').map(|x| x.trim().parse::<u32>()).collect();
+        let v = v.map_err(|_| format!("--assets wants asset ids (numbers), got {a:?}"))?;
+        if v.is_empty() {
+            return Err("--assets is empty".into());
+        }
+        f["assets"] = serde_json::json!(v);
+    }
+    if let Some(k) = kinds {
+        let v: Vec<&str> = k.split(',').map(str::trim).filter(|x| !x.is_empty()).collect();
+        if v.is_empty() || v.iter().any(|x| !x.bytes().all(|b| b.is_ascii_alphanumeric())) {
+            return Err(format!("--kinds wants action type names, got {k:?}"));
+        }
+        f["kinds"] = serde_json::json!(v);
+    }
+    Ok(Some(f))
+}
+
+/// The protocol version a filter needs: v2 none, v3 bundle filter, v4 per-action.
+fn proto_for(filter: Option<&serde_json::Value>) -> u32 {
+    match filter {
+        None => PROTO,
+        Some(f) if f["mode"] == "actions" || f["mode"] == "per_action" => PROTO_ACTIONS,
+        Some(_) => PROTO_FILTER,
+    }
+}
+
+fn read_key(env_key: Option<String>, file: Option<String>, what: &str) -> Option<String> {
+    let k = match (env_key, file) {
+        (Some(k), _) => k,
+        (None, Some(p)) => fs::read_to_string(&p).unwrap_or_else(|e| die(&format!("read {what} {p}: {e}"))),
+        (None, None) => return None,
+    };
+    let k = k.split_whitespace().next().unwrap_or("").to_string();
+    if k.is_empty() {
+        die(&format!("{what} is empty"));
+    }
+    Some(k)
+}
+
+fn parse_opts(args: Vec<String>) -> Opts {
+    // FIRSTLIGHT_<NAME>, else the older HLML_<NAME>
+    let env = |k: &str| {
+        let get = |p: &str| std::env::var(format!("{p}{k}")).ok().filter(|v| !v.is_empty());
+        get("FIRSTLIGHT_").or_else(|| get("HLML_"))
+    };
+    let (mut server, mut fp, mut key_file, mut out) = (env("SERVER"), env("FINGERPRINT"), env("KEY_FILE"), env("OUT"));
+    let (mut server2, mut fp2, mut key_file2) = (env("SERVER2"), env("FINGERPRINT2"), env("KEY_FILE2"));
+    let mut ca_file = env("CA_FILE");
+    let (mut assets, mut kinds): (Option<String>, Option<String>) = (None, None);
+    let (mut actions, mut per_action, mut verify) = (false, false, true);
+    let (mut stdout, mut status_secs, mut stats_file, mut max_secs) = (false, 10, None, None);
+    let (mut format, mut unix, mut trace) = (Format::Frames, None, None);
+    let mut it = args.into_iter().skip(1);
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| it.next().unwrap_or_else(|| die(&format!("{name} needs a value")));
+        match a.as_str() {
+            "--server" => server = Some(val("--server")),
+            "--fingerprint" => fp = Some(val("--fingerprint")),
+            "--ca-file" => ca_file = Some(val("--ca-file")),
+            "--key-file" => key_file = Some(val("--key-file")),
+            "--server2" => server2 = Some(val("--server2")),
+            "--fingerprint2" => fp2 = Some(val("--fingerprint2")),
+            "--key-file2" => key_file2 = Some(val("--key-file2")),
+            "--assets" => assets = Some(val("--assets")),
+            "--kinds" => kinds = Some(val("--kinds")),
+            "--actions" => actions = true,
+            "--per-action" => per_action = true,
+            "--no-verify" => verify = false,
+            "--out" => out = Some(val("--out")),
+            "--format" => {
+                format = match val("--format").as_str() {
+                    "frames" => Format::Frames,
+                    "bundles" => Format::Bundles,
+                    "json" => Format::Json,
+                    "msgpack" => Format::Msgpack,
+                    _ => die("--format is frames, bundles, json or msgpack"),
+                }
+            }
+            "--unix" => unix = Some(PathBuf::from(val("--unix"))),
+            "--stdout" => stdout = true,
+            "--trace" => trace = Some(PathBuf::from(val("--trace"))),
+            "--status-secs" => status_secs = val("--status-secs").parse().unwrap_or_else(|_| die("bad --status-secs")),
+            "--stats-file" => stats_file = Some(PathBuf::from(val("--stats-file"))),
+            "--max-secs" => max_secs = Some(val("--max-secs").parse().unwrap_or_else(|_| die("bad --max-secs"))),
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0)
+            }
+            "-V" | "--version" => {
+                println!("firstlight {VERSION} (protocol v{PROTO}, v{PROTO_FILTER} with a filter, v{PROTO_ACTIONS} with --actions / --per-action; {FORMAT})");
+                std::process::exit(0)
+            }
+            other => die(&format!("unknown argument {other}")),
+        }
+    }
+    let key = read_key(env("KEY"), key_file, "API key").unwrap_or_else(|| die("no API key (use --key-file or FIRSTLIGHT_KEY)"));
+    let server = server.unwrap_or_else(|| die("--server is required"));
+    // no --fingerprint: CA mode (the certificate must be valid for the host)
+    let fingerprints = match fp.as_deref() {
+        Some(f) => parse_fingerprints(f).unwrap_or_else(|| die("--fingerprint must be one or more 64-hex values, comma-separated")),
+        None => Vec::new(),
+    };
+    // a bad name exits here (2), not as a refusal retried forever
+    if let Err(e) = tls_name(&server) {
+        die(&format!("--server: {e}"));
+    }
+    let mut paths = vec![PathCfg { server, fingerprints, key: key.clone() }];
+    if let Some(s2) = server2 {
+        if let Err(e) = tls_name(&s2) {
+            die(&format!("--server2: {e}"));
+        }
+        let fingerprints = match fp2.as_deref().or(fp.as_deref()) {
+            Some(f) => parse_fingerprints(f).unwrap_or_else(|| die("--fingerprint2 must be one or more 64-hex values, comma-separated")),
+            None => Vec::new(),
+        };
+        let key = read_key(env("KEY2"), key_file2, "second API key").unwrap_or(key);
+        if s2 == paths[0].server {
+            die("--server2 is the same as --server");
+        }
+        paths.push(PathCfg { server: s2, fingerprints, key });
+    } else if fp2.is_some() || key_file2.is_some() {
+        die("--fingerprint2 / --key-file2 need --server2");
+    }
+    if ca_file.is_some() && paths.iter().all(|p| !p.fingerprints.is_empty()) {
+        die("--ca-file is for a server checked against CAs; it has no effect with --fingerprint");
+    }
+    if actions && per_action {
+        die("--actions and --per-action are two different record forms; pick one");
+    }
+    if matches!(format, Format::Json | Format::Msgpack) && !per_action {
+        die("--format json / msgpack need --per-action");
+    }
+    if !verify && !per_action {
+        die("--no-verify needs --per-action");
+    }
+    let mode = if per_action { "per_action" } else if actions { "actions" } else { "bundle" };
+    let filter = parse_filter_mode(assets.as_deref(), kinds.as_deref(), mode).unwrap_or_else(|e| die(&e));
+    if out.is_none() && !stdout && unix.is_none() {
+        die("--out DIR, --stdout or --unix PATH is required");
+    }
+    let mut r = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut r).unwrap_or_else(|_| die("no randomness"));
+    Opts { instance: hex(&r), paths, filter, per_action, verify, ca_file: ca_file.map(PathBuf::from), out: out.map(PathBuf::from), format, unix, stdout, trace, status_secs: status_secs.max(1), stats_file, max_secs }
+}
+
+// ---------------------------------------------------------------- TLS: pin or CA
+
+/// The host part of `HOST:PORT` / `[v6]:PORT` (None if there is no port).
+fn host_of(server: &str) -> Option<&str> {
+    let (host, port) = match server.strip_prefix('[') {
+        // brackets hold an IPv6 address only
+        Some(rest) => {
+            let (h, p) = rest.split_once(']')?;
+            h.parse::<std::net::Ipv6Addr>().ok()?;
+            (h, p.strip_prefix(':')?)
+        }
+        // an IPv6 address needs brackets: `2001:db8::1:9000` is ambiguous
+        None => server.rsplit_once(':').filter(|(h, _)| !h.contains(':'))?,
+    };
+    (!host.is_empty() && port.parse::<u16>().is_ok()).then_some(host)
+}
+
+/// The SNI a pinning client sends, whatever `--server` is: a server that picks its certificate by SNI
+/// answers it with the certificate clients pin, and a CA-issued chain only to
+/// its public name, so a pin keeps working with `--server` set to that name.
+const PINNED_SNI: &str = "hl-mempool-api";
+
+/// The server name a path's TLS session uses: CA mode, the `--server` name
+/// (checked against the certificate); pinned, `PINNED_SNI` (the pin is the
+/// whole check).
+fn sni_for(p: &PathCfg) -> Result<ServerName<'static>, String> {
+    if p.fingerprints.is_empty() {
+        tls_name(&p.server)
+    } else {
+        ServerName::try_from(PINNED_SNI).map_err(|e| e.to_string())
+    }
+}
+
+/// The TLS server name for `--server`: the hostname (sent as SNI, and what a
+/// CA-issued certificate must be valid for) or the IP address.
+fn tls_name(server: &str) -> Result<ServerName<'static>, String> {
+    let host = host_of(server).ok_or_else(|| format!("{server} is not HOST:PORT"))?;
+    ServerName::try_from(host.to_string()).map_err(|e| format!("{host} is not a valid TLS server name: {e}"))
+}
+
+#[derive(Debug)]
+struct Pinned {
+    /// any of these leaf-certificate SHA-256s is accepted
+    sha256: Vec<[u8; 32]>,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let got = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
+        if self.sha256.iter().any(|p| got.as_ref() == p) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(format!("server certificate fingerprint mismatch (got {})", hex(got.as_ref()))))
+        }
+    }
+    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(m, c, d, &self.algs)
+    }
+    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(m, c, d, &self.algs)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// The roots CA mode trusts: the PEM file's certificates, or the built-in
+/// Mozilla set (webpki-roots, compiled in: nothing to install on the host).
+fn ca_roots(ca_file: Option<&Path>) -> Result<rustls::RootCertStore, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    let Some(p) = ca_file else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        return Ok(roots);
+    };
+    let certs = CertificateDer::pem_file_iter(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+    for c in certs {
+        let c = c.map_err(|e| format!("parse {}: {e}", p.display()))?;
+        roots.add(c).map_err(|e| format!("{}: not a usable CA certificate: {e}", p.display()))?;
+    }
+    if roots.is_empty() {
+        return Err(format!("{}: no CA certificate in it", p.display()));
+    }
+    Ok(roots)
+}
+
+/// TLS 1.3 only. A non-empty `fp` pins the leaf certificate (any of the
+/// SHA-256s; chain, name and dates are not checked: a self-signed server
+/// certificate works; SNI is `PINNED_SNI`). An empty `fp` is CA mode: the
+/// standard WebPKI checks (chain to a trusted root, valid for the `--server`
+/// hostname, in date; SNI is that hostname).
+fn tls_config(fp: Vec<[u8; 32]>, ca_file: Option<&Path>) -> Result<Arc<rustls::ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let algs = provider.signature_verification_algorithms;
+    let b = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("TLS 1.3 unavailable: {e}"))?;
+    let cfg = if fp.is_empty() {
+        b.with_root_certificates(ca_roots(ca_file)?).with_no_client_auth()
+    } else {
+        b.dangerous().with_custom_certificate_verifier(Arc::new(Pinned { sha256: fp, algs })).with_no_client_auth()
+    };
+    Ok(Arc::new(cfg))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+// ------------------------------------------------------------- frames
+
+/// One TX frame's header fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TxHdr {
+    flags: u8,
+    actions: u16,
+    seq: u64,
+    rx_ns: u64,
+    tx_ns: u64,
+    hash: [u8; 32],
+}
+
+fn le64(b: &[u8], o: usize) -> u64 {
+    let mut x = [0u8; 8];
+    x.copy_from_slice(&b[o..o + 8]);
+    u64::from_le_bytes(x)
+}
+
+/// The 64-byte header of a TX or ACTS record (same layout; for ACTS the
+/// `actions` field counts the actions in the record, not the bundle).
+fn tx_hdr(f: &[u8]) -> Option<TxHdr> {
+    if f.len() < TX_HDR || (f[4] != T_TX && f[4] != T_ACTS && f[4] != T_ACT) {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&f[32..64]);
+    Some(TxHdr { flags: f[5], actions: u16::from_le_bytes([f[6], f[7]]), seq: le64(f, 8), rx_ns: le64(f, 16), tx_ns: le64(f, 24), hash })
+}
+
+/// The record written for `--format bundles`: the same header (LZ4 flag
+/// cleared, length fixed up) followed by the uncompressed bundle. A LZ4 payload
+/// is `[u32 LE size][LZ4 block]` and decompresses to `0x01, varint(len),
+/// bundle` (README "Frame format"; the varint is 1 byte up to 250, 0xfb + u16
+/// LE, 0xfc + u32 LE, 0xfd + u64 LE).
+fn as_bundle_record(f: &[u8]) -> Result<Vec<u8>, String> {
+    let h = tx_hdr(f).ok_or("not a TX frame")?;
+    // an ACTS / ACT record is never compressed: written as received
+    if h.flags & F_LZ4 == 0 || f[4] == T_ACTS || f[4] == T_ACT {
+        return Ok(f.to_vec());
+    }
+    let p = &f[TX_HDR..];
+    if p.len() < 4 {
+        return Err("short LZ4 payload".into());
+    }
+    let unc = u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize;
+    if unc > MAX_FRAME {
+        return Err(format!("LZ4 payload declares {unc} bytes"));
+    }
+    let d = lz4_flex::block::decompress(&p[4..], unc).map_err(|e| format!("LZ4: {e}"))?;
+    let (len, off) = match d.get(..2) {
+        Some([1, n]) if *n <= 0xfa => (*n as u64, 2),
+        Some([1, 0xfb]) => (d.get(2..4).map(|x| u16::from_le_bytes([x[0], x[1]]) as u64).ok_or("short varint")?, 4),
+        Some([1, 0xfc]) => (d.get(2..6).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as u64).ok_or("short varint")?, 6),
+        Some([1, 0xfd]) => (d.get(2..10).map(|x| u64::from_le_bytes(x.try_into().unwrap_or([0; 8]))).ok_or("short varint")?, 10),
+        _ => return Err("LZ4 payload is not a single-bundle payload".into()),
+    };
+    if off as u64 + len != d.len() as u64 {
+        return Err("bundle length does not match the payload".into());
+    }
+    let mut out = Vec::with_capacity(TX_HDR + d.len() - off);
+    out.extend_from_slice(&f[..TX_HDR]);
+    out[5] &= !F_LZ4;
+    let n = (TX_HDR - 4 + d.len() - off) as u32;
+    out[..4].copy_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&d[off..]);
+    Ok(out)
+}
+
+/// A control message (the JSON of a CTL frame), with the fields this client uses.
+#[derive(Debug, Default)]
+struct Ctl {
+    t: String,
+    v: Option<u64>,
+    format: Option<String>,
+    epoch: Option<u64>,
+    label: Option<String>,
+    head: Option<u64>,
+    from: Option<u64>,
+    to: Option<u64>,
+    reason: Option<String>,
+    error: Option<String>,
+    retry_ms: Option<u64>,
+    /// upstream: "down" | "up"
+    state: Option<String>,
+    at_ms: Option<u64>,
+    down_ms: Option<u64>,
+    after_seq: Option<u64>,
+    /// hello / hb: the server's upstream (relay session) state, 0 | 1
+    upstream: Option<u64>,
+    /// error: why (bad_filter)
+    detail: Option<String>,
+    /// v3 hello: the filter the server applies
+    filter: Option<serde_json::Value>,
+    /// hb: the last seq sent, or (filtered) scanned
+    seq: Option<u64>,
+}
+
+fn parse_ctl(json: &[u8]) -> Option<Ctl> {
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    let u = |k: &str| v.get(k).and_then(|x| x.as_u64());
+    Some(Ctl {
+        t: s("t")?, v: u("v"), format: s("format"), epoch: u("epoch"), label: s("label"), head: u("head"), from: u("from"), to: u("to"),
+        reason: s("reason"), error: s("error"), retry_ms: u("retry_ms"), state: s("state"), at_ms: u("at_ms"), down_ms: u("down_ms"),
+        after_seq: u("after_seq"), upstream: u("upstream"), detail: s("detail"), filter: v.get("filter").filter(|f| !f.is_null()).cloned(),
+        seq: u("seq"),
+    })
+}
+
+/// Read one whole frame into `buf` (reused).
+fn read_frame<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> io::Result<()> {
+    let mut l = [0u8; 4];
+    r.read_exact(&mut l)?;
+    let n = u32::from_le_bytes(l) as usize;
+    if !(4..=MAX_FRAME).contains(&n) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame length {n} out of range")));
+    }
+    buf.clear();
+    buf.extend_from_slice(&l);
+    buf.resize(4 + n, 0);
+    r.read_exact(&mut buf[4..])
+}
+
+// ------------------------------------------------------------- output + checkpoint
+
+/// Where the stream stands: the server epoch and the last seq written.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+struct Pos {
+    epoch: u64,
+    seq: Option<u64>,
+}
+
+/// `YYYYMMDD/H` with H in 0..=23 (rejects anything that could leave `out`).
+fn valid_hour(h: &str) -> bool {
+    let Some((d, hh)) = h.split_once('/') else { return false };
+    d.len() == 8
+        && d.bytes().all(|b| b.is_ascii_digit())
+        && (1..=2).contains(&hh.len())
+        && hh.bytes().all(|b| b.is_ascii_digit())
+        && hh.parse::<u8>().map(|x| x < 24).unwrap_or(false)
+}
+
+/// The hour file before `YYYYMMDD/H` (across a day boundary too).
+fn prev_hour(h: &str) -> Option<String> {
+    if !valid_hour(h) {
+        return None;
+    }
+    let (d, hh) = h.split_once('/')?;
+    let secs = hour_secs(d, hh)?.checked_sub(3600)?;
+    Some(hour_of(secs * 1_000_000_000))
+}
+
+/// The hour file after `YYYYMMDD/H`.
+fn next_hour(h: &str) -> Option<String> {
+    let prev = prev_hour(h)?;
+    let (pd, ph) = prev.split_once('/')?;
+    // prev + 2 h: step back once to find the hour's unix time, then forward
+    let base = hour_secs(pd, ph)?;
+    Some(hour_of((base + 2 * 3600) * 1_000_000_000))
+}
+
+/// Unix seconds of `YYYYMMDD` + hour `hh` (UTC).
+fn hour_secs(d: &str, hh: &str) -> Option<u64> {
+    if d.len() != 8 {
+        return None;
+    }
+    let (y, m, day): (i64, i64, i64) = (d[..4].parse().ok()?, d[4..6].parse().ok()?, d[6..].parse().ok()?);
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hh.parse::<i64>().ok()? * 3600;
+    (secs >= 0).then_some(secs as u64)
+}
+
+/// `YYYYMMDD/H` (UTC, hour not padded) for a unix ns time.
+fn hour_of(ns: u64) -> String {
+    let (y, m, d, h, _, _) = civil(ns / 1_000_000_000);
+    format!("{y:04}{m:02}{d:02}/{h}")
+}
+
+/// Writes records to the hourly files and keeps the checkpoint
+/// (`<out>/.firstlight.state`: `epoch seq hour offset`, then
+/// `epoch2 seq2` for a second path) consistent with them: the checkpoint names the current file and the byte offset at which
+/// every record up to `seq` is on disk. At start-up anything past that offset
+/// (records written after the last checkpoint, or a frame cut short by a kill)
+/// is truncated away; the server then re-sends those records on resume. A new
+/// hour file is only ever written after a checkpoint naming it.
+struct Sink {
+    out: Option<PathBuf>,
+    sub: &'static str,
+    cur: String,
+    file: Option<BufWriter<File>>,
+    /// bytes in `cur` once everything buffered is flushed
+    off: u64,
+    /// the hour file the checkpoint named at start-up (`recover`)
+    recovered_hour: String,
+    so: Option<BufWriter<io::Stdout>>,
+    format: Format,
+}
+
+fn die_io(what: &str, e: io::Error) -> ! {
+    log(&format!("{what} failed: {e}; exiting"));
+    std::process::exit(1)
+}
+
+impl Sink {
+    fn new(out: Option<PathBuf>, stdout: bool, format: Format) -> Self {
+        let sub = match format {
+            Format::Frames => "frames",
+            Format::Bundles => "bundles",
+            Format::Json => "json",
+            Format::Msgpack => "msgpack",
+        };
+        Sink { out, sub, cur: String::new(), file: None, off: 0, recovered_hour: String::new(), so: stdout.then(|| BufWriter::with_capacity(1 << 20, io::stdout())), format }
+    }
+
+    fn state_path(&self) -> Option<PathBuf> {
+        self.out.as_ref().map(|d| d.join(STATE_FILE))
+    }
+
+    /// Write one record. `before` is each path's position before this record
+    /// (checkpointed if this record opens a new hour file).
+    fn write(&mut self, hour: &str, rec: &[u8], before: &[Pos]) -> io::Result<()> {
+        if let Some(so) = self.so.as_mut() {
+            return so.write_all(rec);
+        }
+        if self.out.is_none() {
+            return Ok(());
+        }
+        if self.cur != hour || self.file.is_none() {
+            if self.file.is_some() {
+                self.checkpoint(before)?;
+            }
+            let Some((d, h)) = hour.split_once('/') else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad hour"));
+            };
+            let Some(out) = self.out.as_ref() else { return Ok(()) };
+            let dir = out.join(self.sub).join(d);
+            fs::create_dir_all(&dir)?;
+            let f = OpenOptions::new().create(true).append(true).open(dir.join(h))?;
+            // make the new file's directory entries durable before a
+            // checkpoint names it
+            File::open(&dir)?.sync_all()?;
+            if let Some(p) = dir.parent() {
+                File::open(p)?.sync_all()?;
+            }
+            self.off = f.metadata()?.len();
+            self.file = Some(BufWriter::with_capacity(1 << 20, f));
+            self.cur = hour.to_string();
+            self.checkpoint(before)?;
+        }
+        if let Some(f) = self.file.as_mut() {
+            f.write_all(rec)?;
+            self.off += rec.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// A control frame (gap / upstream) for `--stdout` readers; files on
+    /// disk hold records only (their gaps go to `gaps.ndjson`).
+    fn write_ctl(&mut self, f: &[u8]) -> io::Result<()> {
+        match self.so.as_mut() {
+            Some(so) => so.write_all(f),
+            None => Ok(()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(f) = self.file.as_mut() {
+            f.flush()?;
+        }
+        if let Some(s) = self.so.as_mut() {
+            s.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Flush and fsync the data, then durably record every path's position
+    /// with the current file and offset (the checkpoint never gets ahead of
+    /// the data on disk, even across a machine crash).
+    fn checkpoint(&mut self, pos: &[Pos]) -> io::Result<()> {
+        self.flush()?;
+        let Some(path) = self.state_path() else { return Ok(()) };
+        if let Some(f) = self.file.as_mut() {
+            f.get_ref().sync_data()?;
+        }
+        let seq = |p: &Pos| p.seq.map(|s| s.to_string()).unwrap_or_else(|| "-".into());
+        let hour = if self.cur.is_empty() { "-" } else { self.cur.as_str() };
+        let p0 = pos.first().copied().unwrap_or_default();
+        let mut line = format!("{} {} {} {}", p0.epoch, seq(&p0), hour, self.off);
+        for p in pos.iter().skip(1) {
+            line.push_str(&format!(" {} {}", p.epoch, seq(p)));
+        }
+        line.push('\n');
+        let tmp = path.with_extension("tmp");
+        let mut t = File::create(&tmp)?;
+        t.write_all(line.as_bytes())?;
+        t.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        if let Some(dir) = path.parent() {
+            File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Read the checkpoint and cut the named file back to its offset. One
+    /// position per path in the file (a one-path run writes one; a path the
+    /// file does not name starts fresh).
+    fn recover(&mut self) -> io::Result<Vec<Pos>> {
+        let Some(path) = self.state_path() else { return Ok(vec![Pos::default()]) };
+        // Only a missing checkpoint means "new client". Anything else that is
+        // wrong with it must stop us: starting fresh would silently skip what
+        // was published while we were away.
+        let s = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![Pos::default()]),
+            Err(e) => return Err(io::Error::new(e.kind(), format!("read {}: {e}", path.display()))),
+        };
+        let bad = || io::Error::new(io::ErrorKind::InvalidData,
+            format!("checkpoint {} is malformed; delete it to start fresh (records published meanwhile are then skipped)", path.display()));
+        let f: Vec<&str> = s.split_whitespace().collect();
+        if f.len() != 4 && f.len() != 6 {
+            return Err(bad());
+        }
+        let pos_at = |e: &str, q: &str| -> io::Result<Pos> {
+            let epoch: u64 = e.parse().map_err(|_| bad())?;
+            let seq = match q {
+                "-" => None,
+                x => Some(x.parse::<u64>().map_err(|_| bad())?),
+            };
+            Ok(Pos { epoch, seq })
+        };
+        let mut out_pos = vec![pos_at(f[0], f[1])?];
+        if f.len() == 6 {
+            out_pos.push(pos_at(f[4], f[5])?);
+        }
+        if f[2] != "-" && !valid_hour(f[2]) || f[3].parse::<u64>().is_err() {
+            return Err(bad());
+        }
+        if let Some(h) = f.get(2).filter(|h| valid_hour(h)) {
+            self.recovered_hour = h.to_string();
+        }
+        if let (Some(hour), Some(off), Some(out)) = (f.get(2).filter(|h| valid_hour(h)), f.get(3).and_then(|x| x.parse::<u64>().ok()), self.out.as_ref()) {
+            if let Some((d, h)) = hour.split_once('/') {
+                let file = out.join(self.sub).join(d).join(h);
+                if let Ok(md) = fs::metadata(&file) {
+                    if md.len() < off {
+                        log(&format!("WARNING: {} is {} bytes shorter than the checkpoint says (edited or truncated outside this client)", file.display(), off - md.len()));
+                    }
+                    if md.len() > off {
+                        OpenOptions::new().write(true).open(&file)?.set_len(off)?;
+                        log(&format!("recovered: cut {} bytes written after the last checkpoint from {}", md.len() - off, file.display()));
+                    }
+                }
+            }
+        }
+        Ok(out_pos)
+    }
+
+    /// The record keys (bundle hash, action index | WHOLE) already on disk in
+    /// the checkpointed hour file and the hours either side, newest last (at
+    /// most `max`): a restarting client must not write again a bundle whose
+    /// second copy is still to come from the slower path, nor (per-action)
+    /// an action of a bundle it had in part. Frames / bundles: walks frame
+    /// headers only; json / msgpack: reads its own output records back.
+    fn keys_on_disk(&self, max: usize) -> Vec<Key> {
+        let Some(out) = self.out.as_ref() else { return Vec::new() };
+        let cur = if self.cur.is_empty() { &self.recovered_hour } else { &self.cur };
+        if cur.is_empty() {
+            return Vec::new();
+        }
+        let mut files = Vec::new();
+        if let Some(prev) = prev_hour(cur) {
+            files.push(prev);
+        }
+        files.push(cur.clone());
+        // and the hour after it, in case the checkpoint named the older of
+        // two files written around a boundary
+        if let Some(next) = next_hour(cur) {
+            files.push(next);
+        }
+        let mut v = std::collections::VecDeque::new();
+        let push = |k: Key, v: &mut std::collections::VecDeque<Key>| {
+            v.push_back(k);
+            if v.len() > max {
+                v.pop_front();
+            }
+        };
+        for hour in files {
+            let Some((d, h)) = hour.split_once('/') else { continue };
+            let path = out.join(self.sub).join(d).join(h);
+            match self.format {
+                // json / msgpack: only the file's last SEED_TAIL bytes (hour
+                // files of a broad filter are GBs; what a restart can see
+                // again is the last bundle(s) and a slower path's copies)
+                Format::Json => {
+                    use std::io::{BufRead, Seek, SeekFrom};
+                    let Ok(mut f) = File::open(&path) else { continue };
+                    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    let from = len.saturating_sub(SEED_TAIL);
+                    if f.seek(SeekFrom::Start(from)).is_err() {
+                        continue;
+                    }
+                    let mut lines = BufReader::new(f).split(b'\n').map_while(Result::ok);
+                    if from > 0 {
+                        lines.next(); // a partial first line (or a whole one: harmless)
+                    }
+                    for line in lines {
+                        if let Some(k) = peraction::key_of_output(&line, true) {
+                            push(k, &mut v);
+                        }
+                    }
+                }
+                Format::Msgpack => {
+                    // walk the length prefixes (positional 4-byte reads), decode the tail only
+                    use std::os::unix::fs::FileExt;
+                    let Ok(f) = File::open(&path) else { continue };
+                    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    let (mut off, mut l) = (0u64, [0u8; 4]);
+                    while off + 4 <= len {
+                        if f.read_exact_at(&mut l, off).is_err() {
+                            break;
+                        }
+                        let n = u32::from_be_bytes(l) as u64;
+                        if n == 0 || n > MAX_FRAME as u64 * 2 || off + 4 + n > len {
+                            break;
+                        }
+                        if off + SEED_TAIL >= len {
+                            let mut rec = vec![0u8; 4 + n as usize];
+                            if f.read_exact_at(&mut rec, off).is_ok() {
+                                if let Some(k) = peraction::key_of_output(&rec, false) {
+                                    push(k, &mut v);
+                                }
+                            }
+                        }
+                        off += 4 + n;
+                    }
+                }
+                Format::Frames | Format::Bundles => {
+                    let Ok(f) = File::open(&path) else { continue };
+                    // one 64-byte positional read per record (an hour file can be
+                    // several GB; a buffered reader would refill on every skip)
+                    use std::os::unix::fs::FileExt;
+                    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    let mut off = 0u64;
+                    let mut hdr = [0u8; TX_HDR];
+                    while off + TX_HDR as u64 <= len {
+                        if f.read_exact_at(&mut hdr, off).is_err() {
+                            break;
+                        }
+                        let n = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+                        // a bundles-format record is up to MAX_FRAME of bundle plus its header
+                        if !(TX_HDR - 4..=MAX_FRAME + TX_HDR).contains(&n) {
+                            break;
+                        }
+                        let mut hash = [0u8; 32];
+                        hash.copy_from_slice(&hdr[32..64]);
+                        let idx = if hdr[4] == T_ACT { u16::from_le_bytes([hdr[6], hdr[7]]) as u32 } else { WHOLE };
+                        push((hash, idx), &mut v);
+                        off += 4 + n as u64;
+                    }
+                }
+            }
+        }
+        v.into()
+    }
+}
+
+// ------------------------------------------------------------- local socket fan-out
+
+/// `--unix PATH`: each connected consumer gets every record. Best effort: a
+/// consumer whose queue fills (it stopped reading) is dropped; the files on
+/// disk are the durable copy.
+type Subscribers = Arc<Mutex<Vec<SyncSender<Arc<[u8]>>>>>;
+
+#[derive(Clone, Default)]
+struct Fanout {
+    subs: Subscribers,
+}
+
+impl Fanout {
+    fn listen(path: &PathBuf) -> io::Result<Fanout> {
+        use std::os::unix::net::UnixListener;
+        let _ = fs::remove_file(path);
+        let l = UnixListener::bind(path)?;
+        let f = Fanout::default();
+        let subs = f.subs.clone();
+        std::thread::Builder::new().name("unix-accept".into()).spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let (tx, rx) = sync_channel::<Arc<[u8]>>(4096);
+                if let Ok(mut g) = subs.lock() {
+                    g.push(tx);
+                }
+                let _ = std::thread::Builder::new().name("unix-consumer".into()).spawn(move || {
+                    while let Ok(r) = rx.recv() {
+                        if s.write_all(&r).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        })?;
+        Ok(f)
+    }
+
+    fn send(&self, rec: &[u8]) {
+        let Ok(mut g) = self.subs.lock() else { return };
+        if g.is_empty() {
+            return;
+        }
+        let r: Arc<[u8]> = Arc::from(rec);
+        g.retain(|tx| match tx.try_send(r.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                log("local consumer fell behind; dropped");
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        });
+    }
+}
+
+// ------------------------------------------------------------- stats
+
+#[derive(Default)]
+struct Stats {
+    /// records delivered (first copies) in this interval
+    records: u64,
+    bytes: u64,
+    gaps: u64,
+    missing: u64,
+    dups: u64,
+    reconnects: u64,
+    /// server receive -> here, µs (two clocks), first copies
+    lags: Vec<u64>,
+    /// server send -> here, µs (two clocks), first copies
+    wire: Vec<u64>,
+    /// two paths: first copy here minus the EARLIER of the two servers'
+    /// receive times (both clocks), µs: the latency from the earliest server
+    /// sighting over the paths this client reads
+    fleet: Vec<u64>,
+    /// two paths: path 2's server receive time minus path 1's, µs (signed;
+    /// the boxes' clock offset is in it)
+    rx_delta: Vec<i64>,
+    /// two paths: bundles seen on one path only (in PAIR_WAIT)
+    single: u64,
+    /// per-action, cumulative: signers verified, signatures that do not
+    /// recover, wire-form records (not verifiable); and this interval's
+    /// verification time per record, µs
+    verified: u64,
+    bad_sig: u64,
+    unverifiable: u64,
+    verify_us: Vec<u64>,
+    /// per-action: record verified and written (this client's clock) minus
+    /// the server's rx_ns, µs: what a consumer can act on, verification included
+    ready: Vec<u64>,
+    since: Option<Instant>,
+}
+
+fn now_ns() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
+fn now_ms() -> u64 {
+    now_ns() / 1_000_000
+}
+
+/// (y, m, d, H, M, S) from unix seconds (UTC), civil-from-days (H. Hinnant).
+fn civil(secs: u64) -> (i64, i64, i64, u64, u64, u64) {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d, sod / 3600, sod / 60 % 60, sod % 60)
+}
+
+fn utc(secs: u64) -> String {
+    let (y, m, d, hh, mm, ss) = civil(secs);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn log(msg: &str) {
+    eprintln!("{} {msg}", utc(now_ms() / 1000));
+}
+
+fn pct(v: &mut [u64], p: f64) -> Option<u64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    Some(v[((v.len() as f64 - 1.0) * p).round() as usize])
+}
+
+// ------------------------------------------------------------- reconnect policy
+
+/// How a session ended.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    /// reconnect after backoff
+    Retry(String),
+    /// the server shed us for falling behind; it may name a floor
+    Shed(Option<u64>),
+    /// refused (bad key, wrong version, bad request); the server may name a floor
+    Refused(String, Option<u64>),
+    /// the server's session limit is full (transient): retry soon, backing off
+    Busy(Option<u64>),
+    /// --max-secs reached
+    Done,
+    /// another client took over this key: exit (status 3), do not fight it
+    Replaced,
+}
+
+/// A hard refusal (bad key, wrong version) waits at least this long.
+const REFUSED_FLOOR: Duration = Duration::from_secs(60);
+
+/// The wait before the next connection attempt (there is always a floor,
+/// and repeated failures back off exponentially). Every wait
+/// gets full jitter (x0.5..x1.5) so clients dropped together (a server
+/// restart) do not come back as a herd; `busy` (the session limit) retries
+/// from the server's floor with a capped backoff instead of a flat minute,
+/// because the resume ring holds only ~60 s.
+struct Backoff {
+    next: Duration,
+    /// uniform in [0, 1)
+    rand: Box<dyn FnMut() -> f64>,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        let rng = ring::rand::SystemRandom::new();
+        Backoff::with_rand(Box::new(move || {
+            let mut b = [0u8; 4];
+            match ring::rand::SecureRandom::fill(&rng, &mut b) {
+                Ok(()) => u32::from_le_bytes(b) as f64 / (u32::MAX as f64 + 1.0),
+                Err(_) => 0.5,
+            }
+        }))
+    }
+}
+
+impl Backoff {
+    fn with_rand(rand: Box<dyn FnMut() -> f64>) -> Self {
+        Backoff { next: RETRY_FLOOR, rand }
+    }
+
+    /// `lasted` = how long the session that just ended was up.
+    fn wait(&mut self, end: &End, lasted: Duration) -> Duration {
+        if lasted > Duration::from_secs(60) {
+            self.next = RETRY_FLOOR;
+        }
+        let server_floor = |ms: &Option<u64>| Duration::from_millis(ms.unwrap_or(0));
+        // (base, floor): the jittered base never goes under the floor
+        let (base, floor) = match end {
+            End::Retry(_) => (self.next, RETRY_FLOOR),
+            // a shed client is slow for this stream: coming straight back only
+            // repeats the shed, so it backs off like any failure, from the
+            // server's floor
+            End::Shed(ms) | End::Busy(ms) => (self.next.max(server_floor(ms)).min(RETRY_MAX), server_floor(ms).max(RETRY_FLOOR)),
+            End::Refused(_, ms) => (server_floor(ms).max(REFUSED_FLOOR), server_floor(ms).max(REFUSED_FLOOR)),
+            End::Done | End::Replaced => return Duration::ZERO,
+        };
+        self.next = (self.next * 2).min(RETRY_MAX);
+        let j = 0.5 + (self.rand)().clamp(0.0, 1.0);
+        base.mul_f64(j).max(floor)
+    }
+}
+
+// ------------------------------------------------------------- session
+
+/// Positions per path, shared between the merger (which advances them as it
+/// handles records) and each path's transport (which resumes from them).
+type Shared = Arc<Mutex<Vec<Pos>>>;
+
+fn shared_get(s: &Shared, path: usize) -> Pos {
+    s.lock().map(|g| g.get(path).copied().unwrap_or_default()).unwrap_or_default()
+}
+
+/// What a path's transport hands the merger.
+enum Ev<'a> {
+    /// a session is up (hello checked)
+    Hello { path: usize, epoch: u64, head: Option<u64>, upstream: Option<u64> },
+    /// one whole frame (TX or CTL); `more` = further bytes are already buffered
+    Frame { path: usize, frame: &'a mut Vec<u8>, recv_ns: u64, more: bool },
+}
+
+/// `Ev` with an owned frame, sent from a path thread (two paths).
+enum OwnedEv {
+    Hello { path: usize, epoch: u64, head: Option<u64>, upstream: Option<u64> },
+    /// `vf`: the signer check of a per-action record, done ahead on the
+    /// verify pool (`VerifyPool`), with its time in µs
+    Frame { path: usize, frame: Vec<u8>, recv_ns: u64, vf: Option<(peraction::Verify, u64)> },
+    End { path: usize, end: End },
+}
+
+/// `--per-action` (verification on): signer recovery on worker threads, so a
+/// bundle's records (often dozens, ~0.1 ms each) are checked in parallel
+/// instead of one after another on the reading path. Each path thread submits
+/// every ACT record here and hands its events to an in-order emitter, which
+/// waits for each record's result before passing it on: output order is
+/// the stream's.
+/// one record to check, and where its (result, µs) goes
+type VerifyJob = (Vec<u8>, SyncSender<(peraction::Verify, u64)>);
+
+struct VerifyPool {
+    jobs: SyncSender<VerifyJob>,
+}
+
+impl VerifyPool {
+    fn start(threads: usize) -> VerifyPool {
+        let (jobs, rx) = sync_channel::<VerifyJob>(VERIFY_QUEUE);
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..threads.max(1) {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new().name(format!("verify{i}")).spawn(move || loop {
+                let job = match rx.lock() {
+                    Ok(g) => g.recv(),
+                    Err(_) => return,
+                };
+                let Ok((frame, done)) = job else { return };
+                let t0 = Instant::now();
+                let v = peraction::Act::parse(&frame).map_or(peraction::Verify::Off, |a| peraction::verify(&a));
+                let _ = done.send((v, t0.elapsed().as_micros() as u64));
+            });
+        }
+        VerifyPool { jobs }
+    }
+
+    /// Queue one ACT frame; the receiver yields its result.
+    fn submit(&self, frame: &[u8]) -> Option<std::sync::mpsc::Receiver<(peraction::Verify, u64)>> {
+        let (tx, rx) = sync_channel(1);
+        self.jobs.send((frame.to_vec(), tx)).ok()?;
+        Some(rx)
+    }
+}
+
+/// Frames a path may have between reading and the merger while their signers
+/// are checked (a few bundles of a few dozen records keep 4 workers busy;
+/// bounded so back-pressure still reaches the socket, as the merger's
+/// 16-frame channel does)
+const VERIFY_QUEUE: usize = 512;
+
+fn verify_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1)).clamp(1, 4)
+}
+
+/// The merger's answer to an event (single path: whether to go on).
+enum Flow {
+    Go,
+    Stop(End),
+}
+
+/// One session on path `path`: connect, authenticate (resuming from the
+/// shared position), check the hello, then hand every frame to `on` until
+/// the stream ends. Never writes output itself.
+fn transport(o: &Opts, path: usize, tls: &Arc<rustls::ClientConfig>, shared: &Shared, on: &mut dyn FnMut(Ev<'_>) -> Flow) -> End {
+    let p = &o.paths[path];
+    let addrs: Vec<std::net::SocketAddr> = match p.server.to_socket_addrs() {
+        Ok(a) => a.collect(),
+        Err(e) => return End::Retry(format!("cannot resolve {}: {e}", p.server)),
+    };
+    // every resolved address in turn (a host whose first address, e.g. an
+    // IPv6 one, is unreachable still connects)
+    let mut last_err = format!("cannot resolve {}", p.server);
+    let mut sock = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(10)) {
+            Ok(s) => {
+                sock = Some(s);
+                break;
+            }
+            Err(e) => last_err = format!("connect {addr}: {e}"),
+        }
+    }
+    let Some(sock) = sock else { return End::Retry(last_err) };
+    let _ = sock.set_nodelay(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(10)));
+    let name = match sni_for(p) {
+        Ok(n) => n,
+        Err(e) => return End::Refused(format!("tls name: {e}"), None),
+    };
+    let conn = match rustls::ClientConnection::new(tls.clone(), name) {
+        Ok(c) => c,
+        Err(e) => return End::Retry(format!("tls: {e}")),
+    };
+    let mut tls_stream = rustls::StreamOwned::new(conn, sock);
+    // epoch 0 = a new client (no checkpoint): ask for live records only.
+    // Otherwise resume after `seq`, or from seq 0 of the epoch if we hold none.
+    let pos = shared_get(shared, path);
+    let resume = (pos.epoch != 0).then(|| serde_json::json!({"epoch": pos.epoch, "seq": pos.seq}));
+    let v = proto_for(o.filter.as_ref());
+    let mut auth = serde_json::json!({
+        "v": v, "key": p.key, "resume": resume,
+        "client": format!("firstlight/{VERSION}"),
+        "instance": o.instance,
+    });
+    if let Some(f) = &o.filter {
+        auth["filter"] = f.clone();
+    }
+    let mut a = serde_json::to_vec(&auth).unwrap_or_default();
+    a.push(b'\n');
+    if let Err(e) = tls_stream.write_all(&a).and_then(|_| tls_stream.flush()) {
+        // the handshake runs here: a certificate the CA check refuses says how to fix it
+        let hint = if p.fingerprints.is_empty() && e.to_string().contains("invalid peer certificate") {
+            " (the server certificate is not valid for this host under the trusted CAs; for a self-signed server certificate use --fingerprint)"
+        } else {
+            ""
+        };
+        return End::Retry(format!("tls/auth write: {e}{hint}"));
+    }
+    let mut r = BufReader::with_capacity(1 << 20, tls_stream);
+    let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
+    // A v1 server answers a v2 auth with a JSON line, `{"t":...`.
+    // Those 4 bytes read as a v2 length are ~578 MB, over MAX_FRAME, so the
+    // check cannot fire on a real v2 frame (a single `{` can: it is just a
+    // length byte of 123).
+    match r.fill_buf_peek() {
+        Ok(pk) if looks_like_v1(&pk) => return End::Refused("server speaks protocol v1 (JSON lines); this client needs v2".into(), None),
+        Ok(_) => {}
+        Err(e) => return End::Retry(format!("hello read: {e}")),
+    }
+    if let Err(e) = read_frame(&mut r, &mut buf) {
+        return End::Retry(format!("hello read: {e}"));
+    }
+    let hello = match (buf.get(4), buf.get(CTL_HDR..).and_then(parse_ctl)) {
+        (Some(&T_CTL), Some(c)) => c,
+        _ => return End::Retry("first frame is not a hello".into()),
+    };
+    if hello.t == "error" {
+        let err = hello.error.clone().unwrap_or_else(|| "?".into());
+        let detail = hello.detail.as_deref().map(|d| format!(" ({d})")).unwrap_or_default();
+        return match err.as_str() {
+            "replaced" => End::Replaced,
+            "busy" => End::Busy(hello.retry_ms),
+            "bad_version" if v == PROTO_FILTER => End::Refused(
+                "server does not support filters (protocol v3): upgrade the server or run without --assets/--kinds".into(),
+                hello.retry_ms,
+            ),
+            "bad_version" if v == PROTO_ACTIONS => End::Refused(
+                "server does not support per-action records (protocol v4): upgrade the server or run without --actions / --per-action".into(),
+                hello.retry_ms,
+            ),
+            "bad_filter" if o.per_action && detail.contains("per_action") => End::Refused(
+                format!("server does not offer one record per action{detail}: upgrade the server, or use --actions"),
+                hello.retry_ms,
+            ),
+            _ => End::Refused(format!("server refused: {err}{detail}"), hello.retry_ms),
+        };
+    }
+    if hello.t != "hello" || hello.v != Some(v as u64) || hello.format.as_deref() != Some(FORMAT) {
+        return End::Refused(format!("unsupported server hello (t={} v={:?} format={:?})", hello.t, hello.v, hello.format), None);
+    }
+    if o.filter.is_some() && !hello.filter.as_ref().is_some_and(|f| f.is_object()) {
+        // a v3 server always echoes the filter it applies; without it we
+        // cannot know the stream is the one we asked for
+        return End::Refused("server did not confirm the filter".into(), None);
+    }
+    let want_mode = o.filter.as_ref().map(|f| f["mode"].clone()).unwrap_or_default();
+    if v == PROTO_ACTIONS && hello.filter.as_ref().map(|f| &f["mode"]) != Some(&want_mode) {
+        // per-action records were asked for; never accept a different stream silently
+        return End::Refused("server did not confirm per-action mode".into(), None);
+    }
+    let epoch = hello.epoch.unwrap_or(0);
+    let tag = if o.paths.len() > 1 { format!("[path {}] ", path + 1) } else { String::new() };
+    let fdesc = hello.filter.as_ref().map(|f| format!(", filter {f}")).unwrap_or_default();
+    log(&format!("{tag}connected to {} as {} (epoch {epoch}, resume {:?}{fdesc})", p.server, hello.label.as_deref().unwrap_or("?"), pos.seq));
+    if let Flow::Stop(e) = on(Ev::Hello { path, epoch, head: hello.head, upstream: hello.upstream }) {
+        return e;
+    }
+    loop {
+        if let Err(e) = read_frame(&mut r, &mut buf) {
+            return End::Retry(if e.kind() == io::ErrorKind::UnexpectedEof { "server closed the stream".into() } else { format!("read: {e}") });
+        }
+        let recv_ns = now_ns();
+        if buf.get(4) == Some(&T_CTL) {
+            // the session-ending messages are the transport's to act on
+            if let Some(m) = buf.get(CTL_HDR..).and_then(parse_ctl) {
+                match m.t.as_str() {
+                    "bye" => {
+                        return match m.reason.as_deref().unwrap_or("?") {
+                            "replaced" => End::Replaced,
+                            "shed" => End::Shed(m.retry_ms),
+                            why => End::Retry(format!("server said bye: {why}")),
+                        };
+                    }
+                    "error" if m.error.as_deref() == Some("busy") => return End::Busy(m.retry_ms),
+                    "error" => return End::Refused(format!("server error: {}", m.error.as_deref().unwrap_or("?")), m.retry_ms),
+                    _ => {}
+                }
+            } else {
+                return End::Retry("bad control frame".into());
+            }
+        }
+        let more = !r.buffer().is_empty();
+        if let Flow::Stop(e) = on(Ev::Frame { path, frame: &mut buf, recv_ns, more }) {
+            return e;
+        }
+        if buf.capacity() == 0 {
+            // the frame was moved out (two paths): start the next one small
+            buf = Vec::with_capacity(64 << 10);
+        }
+    }
+}
+
+/// Per-path state the merger keeps.
+#[derive(Default)]
+struct PathSt {
+    pos: Pos,
+    /// the current session's server epoch
+    epoch: u64,
+    /// a server restart was seen; the old position is kept until the new
+    /// epoch's first gap or record
+    switching: bool,
+    upstream_down: bool,
+    /// per-action: the seq of a bundle whose last record has not come yet
+    /// (the position stays before it; no checkpoint is taken meanwhile)
+    partial: Option<u64>,
+    /// when that bundle's first record came (checkpoints wait for it at most
+    /// PARTIAL_HOLD)
+    partial_at: Option<Instant>,
+    upstream_outages: u64,
+    upstream_down_ms: u64,
+    /// (at_ms, state) of recent upstream events handled (a resume may re-send them)
+    upstream_handled: std::collections::VecDeque<(u64, bool)>,
+    /// two paths, this interval: copies received, first copies, and how much
+    /// later (µs, this client's clock) the losing copies arrived
+    copies: u64,
+    firsts: u64,
+    loser_lag: Vec<u64>,
+    /// cumulative firsts / copies
+    firsts_total: u64,
+    copies_total: u64,
+}
+
+/// Two paths: one bundle hash seen.
+struct SeenE {
+    first_path: u8,
+    first_recv: u64,
+    /// each path's server receive time (0 = no copy from it yet)
+    rx: [u64; 2],
+    paired: bool,
+}
+
+#[derive(Default)]
+struct Seen {
+    map: std::collections::HashMap<Key, SeenE>,
+    /// (when first seen, hash), for forgetting after SEEN_KEEP / SEEN_MAX
+    order: std::collections::VecDeque<(u64, Key)>,
+    /// (when first seen, hash), for counting a one-path bundle after PAIR_WAIT
+    pending: std::collections::VecDeque<(u64, Key)>,
+}
+
+/// Owns everything durable: output, checkpoint, gap log, stats, and (two
+/// paths) the first-copy-wins dedup.
+struct Merger<'a> {
+    o: &'a Opts,
+    sink: Sink,
+    fan: Option<Fanout>,
+    trace: Option<BufWriter<File>>,
+    st: Stats,
+    paths: Vec<PathSt>,
+    shared: Shared,
+    seen: Option<Seen>,
+    last_save: Instant,
+    deadline: Option<Instant>,
+    /// the next frame's signer check, already done on the verify pool
+    pre_vf: Option<(peraction::Verify, u64)>,
+}
+
+impl<'a> Merger<'a> {
+    fn positions(&self) -> Vec<Pos> {
+        self.paths.iter().map(|p| p.pos).collect()
+    }
+
+    fn publish(&self, path: usize) {
+        if let Ok(mut g) = self.shared.lock() {
+            if let Some(x) = g.get_mut(path) {
+                *x = self.paths[path].pos;
+            }
+        }
+    }
+
+    fn checkpoint(&mut self) {
+        let pos = self.positions();
+        self.sink.checkpoint(&pos).unwrap_or_else(|e| die_io("checkpoint", e));
+        if let Some(t) = self.trace.as_mut() {
+            let _ = t.flush();
+        }
+        self.last_save = Instant::now();
+    }
+
+    fn tag(&self, path: usize) -> String {
+        if self.paths.len() > 1 {
+            format!("[path {}] ", path + 1)
+        } else {
+            String::new()
+        }
+    }
+
+    fn handle(&mut self, ev: Ev<'_>) -> Flow {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            self.sink.flush().unwrap_or_else(|e| die_io("flush", e));
+            return Flow::Stop(End::Done);
+        }
+        match ev {
+            Ev::Hello { path, epoch, head, upstream } => {
+                self.paths[path].epoch = epoch;
+                self.paths[path].partial = None;
+                // Seqs are per server epoch. A fresh client starts live after
+                // the server's head, so that head is its baseline. After a
+                // server restart the old position is KEPT until the new
+                // epoch's first gap/record arrives, so a drop in between
+                // re-asks for the full replay instead of resuming live-only.
+                let pos = self.paths[path].pos;
+                if pos.epoch == 0 {
+                    self.paths[path].pos = Pos { epoch, seq: head };
+                    self.publish(path);
+                    self.checkpoint();
+                } else if epoch != pos.epoch {
+                    log(&format!("{}server restarted (epoch {} -> {epoch}); its sequence numbers start over", self.tag(path), pos.epoch));
+                    self.paths[path].switching = true;
+                } else {
+                    self.paths[path].switching = false;
+                }
+                if let Some(u) = upstream {
+                    self.upstream_state(path, u == 1, "hello");
+                }
+                Flow::Go
+            }
+            Ev::Frame { path, frame, recv_ns, more } => {
+                match frame.get(4).copied() {
+                    Some(T_TX) | Some(T_ACTS) | Some(T_ACT) => self.on_tx(path, frame, recv_ns),
+                    Some(T_CTL) => self.on_ctl(path, frame),
+                    _ => {} // unknown frame types are skipped (forward compatible)
+                }
+                self.after(more);
+                Flow::Go
+            }
+        }
+    }
+
+    /// Checkpoint about once a second; otherwise flush once everything
+    /// already received is written; status; two-path bookkeeping.
+    fn after(&mut self, more: bool) {
+        // per-action: not between a bundle's records (the checkpoint then names
+        // a bundle boundary), unless a bundle stayed partial past PARTIAL_HOLD;
+        // a mid-bundle checkpoint is still safe (the position stays before the
+        // bundle, and its replay is deduplicated by the keys seeded from disk)
+        let mid_bundle = self.paths.iter().any(|p| p.partial.is_some() && p.partial_at.is_some_and(|t| t.elapsed() < PARTIAL_HOLD));
+        if self.last_save.elapsed() >= Duration::from_secs(1) && !mid_bundle {
+            self.checkpoint();
+        } else if !more {
+            self.sink.flush().unwrap_or_else(|e| die_io("flush", e));
+        }
+        self.expire_seen(now_ns());
+        let pos = self.paths.first().map(|p| p.pos).unwrap_or_default();
+        maybe_status(self.o, &mut self.st, &mut self.paths, &pos, true);
+    }
+
+    fn on_tx(&mut self, path: usize, frame: &mut [u8], recv_ns: u64) {
+        let Some(h) = tx_hdr(frame) else { return };
+        let filtered = self.o.filter.is_some();
+        let epoch = self.paths[path].epoch;
+        // per-action: (hash, index) and whether this record closes its bundle
+        let act = frame[4] == T_ACT;
+        if self.o.per_action && frame[4] == T_ACTS {
+            // never asked for: a per-action session gets ACT and whole TX records only
+            log(&format!("{}seq {}: unexpected ACTS record on a per-action session; skipped", self.tag(path), h.seq));
+            return;
+        }
+        let (key, closes): (Key, bool) = if act {
+            match peraction::Act::parse(frame) {
+                Some(a) => ((h.hash, a.index as u32), a.last()),
+                None => {
+                    log(&format!("{}seq {}: malformed per-action record; skipped", self.tag(path), h.seq));
+                    return;
+                }
+            }
+        } else {
+            ((h.hash, WHOLE), true)
+        };
+        if self.paths[path].switching {
+            // first record of the new epoch with no gap before it: the server
+            // replays its ring from seq 0 (a filtered one: its first match)
+            self.paths[path].pos = Pos { epoch, seq: None };
+            self.paths[path].switching = false;
+            if h.seq != 0 && !filtered {
+                self.st.gaps += 1;
+                self.st.missing += h.seq;
+                log(&format!("{}UNANNOUNCED gap: new epoch starts at seq {}", self.tag(path), h.seq));
+            }
+        }
+        if let Some(last) = self.paths[path].pos.seq {
+            if h.seq <= last {
+                self.st.dups += 1;
+                return;
+            }
+            // under a filter the server's seqs skip what it filtered out:
+            // that is not a loss (losses are announced gaps)
+            if h.seq != last + 1 && !filtered {
+                self.st.gaps += 1;
+                self.st.missing += h.seq - last - 1;
+                log(&format!("{}UNANNOUNCED gap: seq {last} -> {} ({} missing)", self.tag(path), h.seq, h.seq - last - 1));
+            }
+        }
+        // a new bundle while one was in part: its last record never came (not
+        // expected: a session sends a bundle's records back to back)
+        if let Some(p) = self.paths[path].partial.filter(|p| *p != h.seq) {
+            // its remaining actions are lost: announced like a gap (count unknown)
+            self.st.gaps += 1;
+            log(&format!("{}seq {p}: per-action bundle ended without its last record; its remaining actions are missing", self.tag(path)));
+            let mut j = serde_json::json!({"kind": "partial_bundle", "epoch": epoch, "seq": p, "recv_ms": now_ms()});
+            if self.paths.len() > 1 {
+                j["path"] = serde_json::json!(path + 1);
+            }
+            gap_event(self.o, j);
+        }
+        // two paths (and per-action replays): is this the first copy?
+        let first = match self.seen.as_mut() {
+            None => true,
+            Some(seen) => match seen.map.get_mut(&key) {
+                Some(e) => {
+                    if e.rx[path] == 0 {
+                        e.rx[path] = h.rx_ns.max(1);
+                    }
+                    let lag = recv_ns.saturating_sub(e.first_recv) / 1000;
+                    if !e.paired && e.first_path as usize != path {
+                        e.paired = true;
+                        self.paths[path].loser_lag.push(lag);
+                        let early = e.rx[0].min(e.rx[1]);
+                        self.st.fleet.push(e.first_recv.saturating_sub(early) / 1000);
+                        self.st.rx_delta.push((e.rx[1] as i64 - e.rx[0] as i64) / 1000);
+                    }
+                    false
+                }
+                // recorded as seen only once it is written (below), so a copy
+                // that fails to unpack does not hide the other path's copy
+                None => true,
+            },
+        };
+        let before = self.positions();
+        self.paths[path].copies += 1;
+        self.paths[path].copies_total += 1;
+        if first {
+            if path == 1 {
+                // a client-side mark (README): the second path delivered it
+                frame[5] |= F_PATH2;
+            }
+            let tagp = (self.paths.len() > 1).then_some(path);
+            let rec = if act {
+                let a = peraction::Act::parse(frame);
+                let pre = self.pre_vf.take();
+                let vf = match (&a, self.o.verify, pre) {
+                    (Some(_), true, Some((v, us))) => {
+                        self.st.verify_us.push(us);
+                        v
+                    }
+                    (Some(a), true, None) => {
+                        let t0 = Instant::now();
+                        let v = peraction::verify(a);
+                        self.st.verify_us.push(t0.elapsed().as_micros() as u64);
+                        v
+                    }
+                    _ => peraction::Verify::Off,
+                };
+                match vf {
+                    peraction::Verify::Ok(_) => self.st.verified += 1,
+                    peraction::Verify::BadSignature => {
+                        self.st.bad_sig += 1;
+                        if self.st.bad_sig <= 10 {
+                            log(&format!("{}seq {} action {}: signature does not recover (bad_signature)", self.tag(path), h.seq, key.1));
+                        }
+                    }
+                    peraction::Verify::Unverifiable => self.st.unverifiable += 1,
+                    peraction::Verify::Off => {}
+                }
+                match (self.o.format, &a) {
+                    (Format::Json, Some(a)) => std::borrow::Cow::Owned(peraction::json_line(a, &vf, recv_ns, tagp)),
+                    (Format::Msgpack, Some(a)) => std::borrow::Cow::Owned(peraction::msgpack_record(a, &vf, recv_ns, tagp)),
+                    _ => std::borrow::Cow::Borrowed(&frame[..]),
+                }
+            } else {
+                match self.o.format {
+                    Format::Frames => std::borrow::Cow::Borrowed(&frame[..]),
+                    f => match as_bundle_record(frame) {
+                        Ok(b) if f == Format::Bundles => std::borrow::Cow::Owned(b),
+                        Ok(b) => {
+                            // a whole bundle in a per-action json / msgpack stream
+                            let (inline, bundle) = (h.flags & 0x01 != 0, b.get(TX_HDR..).unwrap_or_default());
+                            std::borrow::Cow::Owned(if f == Format::Json {
+                                peraction::json_tx_line(h.seq, &h.hash, h.rx_ns, h.tx_ns, recv_ns, inline, h.actions, bundle, tagp)
+                            } else {
+                                peraction::msgpack_tx(h.seq, &h.hash, h.rx_ns, h.tx_ns, recv_ns, inline, h.actions, bundle, tagp)
+                            })
+                        }
+                        Err(e) => {
+                            // a payload we cannot unpack is not written; the seq still advances
+                            log(&format!("{}seq {}: {e}; record not written", self.tag(path), h.seq));
+                            self.paths[path].pos.seq = Some(h.seq);
+                            self.paths[path].partial = None;
+                            self.publish(path);
+                            return;
+                        }
+                    },
+                }
+            };
+            // two paths: the servers' clocks differ by ms, so near an hour
+            // boundary their records would flip between two hour files (and
+            // the checkpoint with them); the newest hour already open wins.
+            // One path keeps the record's own UTC hour.
+            let mut hour = hour_of(h.rx_ns);
+            // only the hour just before the open one is pulled forward, so a
+            // record with a wild timestamp cannot drag the file
+            if self.paths.len() > 1 && prev_hour(&self.sink.cur).as_deref() == Some(hour.as_str()) {
+                hour = self.sink.cur.clone();
+            }
+            if let Err(e) = self.sink.write(&hour, &rec, &before) {
+                die_io("write", e);
+            }
+            if let Some(f) = self.fan.as_ref() {
+                f.send(&rec);
+            }
+            if act {
+                self.st.ready.push(now_ns().saturating_sub(h.rx_ns) / 1000);
+            }
+            if let Some(seen) = self.seen.as_mut() {
+                let mut rx = [0u64; 2];
+                rx[path] = h.rx_ns.max(1);
+                seen.map.insert(key, SeenE { first_path: path as u8, first_recv: recv_ns, rx, paired: false });
+                seen.order.push_back((recv_ns, key));
+                if self.paths.len() > 1 {
+                    seen.pending.push_back((recv_ns, key));
+                }
+            }
+            self.paths[path].firsts += 1;
+            self.paths[path].firsts_total += 1;
+            self.st.records += 1;
+            self.st.bytes += frame.len() as u64;
+            self.st.lags.push(recv_ns.saturating_sub(h.rx_ns) / 1000);
+            self.st.wire.push(recv_ns.saturating_sub(h.tx_ns) / 1000);
+        }
+        if let Some(t) = self.trace.as_mut() {
+            let _ = writeln!(t, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", h.seq, h.flags, h.actions, frame.len(), h.rx_ns, h.tx_ns, recv_ns, hex(&h.hash), path + 1, first as u8);
+        }
+        // the position moves past a bundle only once its last record is in
+        if closes {
+            self.paths[path].pos.seq = Some(h.seq);
+            self.paths[path].partial = None;
+            self.publish(path);
+        } else if self.paths[path].partial != Some(h.seq) {
+            self.paths[path].partial = Some(h.seq);
+            self.paths[path].partial_at = Some(Instant::now());
+        }
+    }
+
+    fn on_ctl(&mut self, path: usize, frame: &[u8]) {
+        let Some(m) = frame.get(CTL_HDR..).and_then(parse_ctl) else { return };
+        let epoch = self.paths[path].epoch;
+        match m.t.as_str() {
+            "gap" => {
+                let (from, to) = (m.from.unwrap_or(0), m.to.unwrap_or(0));
+                self.st.gaps += 1;
+                self.st.missing += to.saturating_sub(from) + 1;
+                log(&format!("{}gap announced by server: seq {from}..={to} not available ({})", self.tag(path), m.reason.as_deref().unwrap_or("?")));
+                let mut j = serde_json::json!({"kind": "seq", "epoch": epoch, "from": from, "to": to, "reason": m.reason, "recv_ms": now_ms()});
+                if self.paths.len() > 1 {
+                    j["path"] = serde_json::json!(path + 1);
+                }
+                gap_event(self.o, j);
+                self.forward_ctl(frame);
+                // records up to `to` will never come; continue after it
+                self.paths[path].pos = Pos { epoch, seq: Some(to) };
+                self.paths[path].partial = None;
+                self.paths[path].switching = false;
+                self.publish(path);
+            }
+            "hb" => {
+                if let Some(u) = m.upstream {
+                    self.upstream_state(path, u == 1, "hb");
+                }
+                // under a filter, hb's seq is the last seq the server SCANNED
+                // for us (sent or filtered out): resume from there
+                if self.o.filter.is_some() && !self.paths[path].switching {
+                    if let Some(q) = m.seq {
+                        let p = &mut self.paths[path].pos;
+                        if p.epoch == epoch && p.seq.is_none_or(|s| q > s) {
+                            p.seq = Some(q);
+                            self.paths[path].partial = None;
+                            self.publish(path);
+                        }
+                    }
+                }
+            }
+            "upstream" => {
+                let up = m.state.as_deref() == Some("up");
+                // a resume may re-send events already handled
+                let id = m.at_ms.map(|t| (t, up));
+                let ps = &mut self.paths[path];
+                if id.is_none_or(|id| !ps.upstream_handled.contains(&id)) {
+                    if let Some(id) = id {
+                        ps.upstream_handled.push_back(id);
+                        if ps.upstream_handled.len() > 64 {
+                            ps.upstream_handled.pop_front();
+                        }
+                    }
+                    self.upstream_event(path, &m, up, epoch);
+                    self.forward_ctl(frame);
+                }
+            }
+            _ => {} // unknown control messages are ignored (forward compatible)
+        }
+    }
+
+    /// A session on `path` ended (already logged by whoever retries it).
+    fn on_end(&mut self, path: usize, end: &End) {
+        self.sink.flush().unwrap_or_else(|e| die_io("flush", e));
+        if self.paths.iter().all(|p| p.partial.is_none()) {
+            self.checkpoint();
+        }
+        // the resumed session replays that bundle from its first record (its
+        // records already written are deduplicated by (hash, index))
+        self.paths[path].partial = None;
+        if *end == End::Replaced {
+            log(&format!("{}another client connected with this API key and took over; exiting (status 3)", self.tag(path)));
+            std::process::exit(3);
+        }
+        if *end != End::Done {
+            self.st.reconnects += 1;
+        }
+    }
+
+    /// Two paths: count bundles that stayed one-path past PAIR_WAIT (their
+    /// earliest-sighting time is their only copy's), forget old hashes.
+    fn expire_seen(&mut self, now: u64) {
+        let Some(seen) = self.seen.as_mut() else { return };
+        let wait = PAIR_WAIT.as_nanos() as u64;
+        while let Some(&(t, h)) = seen.pending.front() {
+            if now.saturating_sub(t) < wait {
+                break;
+            }
+            seen.pending.pop_front();
+            if let Some(e) = seen.map.get(&h) {
+                if !e.paired {
+                    self.st.single += 1;
+                    let rx = e.rx[0].max(e.rx[1]);
+                    self.st.fleet.push(e.first_recv.saturating_sub(rx) / 1000);
+                }
+            }
+        }
+        let keep = SEEN_KEEP.as_nanos() as u64;
+        while let Some(&(t, h)) = seen.order.front() {
+            if now.saturating_sub(t) < keep && seen.map.len() <= SEEN_MAX {
+                break;
+            }
+            seen.order.pop_front();
+            seen.map.remove(&h);
+        }
+    }
+
+    /// Forward a gap/upstream control frame to live consumers (`--unix`,
+    /// `--stdout`); they skip types they do not handle (README "Frame format").
+    fn forward_ctl(&mut self, f: &[u8]) {
+        // json / msgpack output: the control message in that format, so a
+        // reader of `--stdout` / `--unix` never meets an mpx1 frame
+        let rendered = match self.o.format {
+            Format::Json | Format::Msgpack => match peraction::render_ctl(f.get(CTL_HDR..).unwrap_or_default(), self.o.format == Format::Json) {
+                Some(r) => std::borrow::Cow::Owned(r),
+                None => return,
+            },
+            _ => std::borrow::Cow::Borrowed(f),
+        };
+        if let Some(fan) = self.fan.as_ref() {
+            fan.send(&rendered);
+        }
+        self.sink.write_ctl(&rendered).unwrap_or_else(|e| die_io("write", e));
+    }
+
+    /// An `upstream` control message: the server's relay session
+    /// dropped or came back. The seq stream stays contiguous across it, but txs
+    /// the relay saw while it was down never reached the server: an interval that
+    /// may be incomplete, which no seq can express. Logged, counted, written as a
+    /// gap event.
+    fn upstream_event(&mut self, path: usize, m: &Ctl, up: bool, epoch: u64) {
+        let at = m.at_ms.map(|t| utc(t / 1000)).unwrap_or_else(|| "?".into());
+        let after = m.after_seq.map(|s| s.to_string()).unwrap_or_else(|| "-".into());
+        let tag = self.tag(path);
+        let ps = &mut self.paths[path];
+        if up {
+            let d = m.down_ms.unwrap_or(0);
+            if ps.upstream_down {
+                ps.upstream_down_ms += d;
+            }
+            ps.upstream_down = false;
+            log(&format!("{tag}upstream gap: the server's relay session was down {d} ms, back at {at} (after seq {after}); txs the relay saw in that interval may be missing from the stream"));
+        } else {
+            if !ps.upstream_down {
+                ps.upstream_outages += 1;
+            }
+            ps.upstream_down = true;
+            log(&format!("{tag}UPSTREAM DOWN at {at} (after seq {after}): the server's relay session dropped; records may be missing until it is back"));
+        }
+        let mut j = serde_json::json!({"kind": "upstream", "state": if up { "up" } else { "down" }, "epoch": epoch,
+            "at_ms": m.at_ms, "down_ms": m.down_ms, "after_seq": m.after_seq, "recv_ms": now_ms()});
+        if self.paths.len() > 1 {
+            j["path"] = serde_json::json!(path + 1);
+        }
+        gap_event(self.o, j);
+    }
+
+    /// The upstream state as `hello` / `hb` report it; catches an event that was
+    /// missed (e.g. while this client was disconnected and not resuming).
+    fn upstream_state(&mut self, path: usize, up: bool, from: &str) {
+        let tag = self.tag(path);
+        let ps = &mut self.paths[path];
+        if up == !ps.upstream_down {
+            return;
+        }
+        if up {
+            ps.upstream_down = false;
+            log(&format!("{tag}upstream is back ({from}); the outage length is unknown here"));
+        } else {
+            ps.upstream_down = true;
+            ps.upstream_outages += 1;
+            log(&format!("{tag}UPSTREAM DOWN ({from}): the server's relay session is not streaming; records may be missing until it is back"));
+        }
+        let mut j = serde_json::json!({"kind": "upstream", "state": if up { "up" } else { "down" }, "source": from, "recv_ms": now_ms()});
+        if self.paths.len() > 1 {
+            j["path"] = serde_json::json!(path + 1);
+        }
+        gap_event(self.o, j);
+    }
+}
+
+/// Append one gap event to `<out>/gaps.ndjson` (not with `--stdout`).
+fn gap_event(o: &Opts, j: serde_json::Value) {
+    let Some(dir) = o.out.as_ref().filter(|_| !o.stdout) else { return };
+    match OpenOptions::new().create(true).append(true).open(dir.join(GAPS_FILE)) {
+        Ok(mut f) => {
+            let _ = writeln!(f, "{j}");
+        }
+        Err(e) => log(&format!("cannot append to {}: {e}", dir.join(GAPS_FILE).display())),
+    }
+}
+
+/// Two paths (or one path with per-action verification): one thread per path
+/// runs sessions back to back (with its own
+/// backoff) and sends every event to the merger on the main thread.
+fn path_thread(o: &Opts, path: usize, tls: &Arc<rustls::ClientConfig>, shared: &Shared, tx: &SyncSender<OwnedEv>, stop: &std::sync::atomic::AtomicBool, pool: Option<&VerifyPool>) {
+    type Pending = (OwnedEv, Option<std::sync::mpsc::Receiver<(peraction::Verify, u64)>>);
+    // with a verify pool: events go through an in-order emitter that attaches
+    // each ACT record's result (waiting for it) before the merger sees it
+    let (etx, erx) = sync_channel::<Pending>(VERIFY_QUEUE);
+    std::thread::scope(|sc| {
+        if pool.is_some() {
+            let tx = tx.clone();
+            let spawned = std::thread::Builder::new().name(format!("emit{}", path + 1)).spawn_scoped(sc, move || {
+                for (mut ev, r) in erx {
+                    if let (OwnedEv::Frame { vf, .. }, Some(r)) = (&mut ev, r) {
+                        *vf = r.recv().ok();
+                    }
+                    if tx.send(ev).is_err() {
+                        return;
+                    }
+                }
+            });
+            if let Err(e) = spawned {
+                log(&format!("cannot start the per-action emitter thread: {e}; exiting"));
+                std::process::exit(1);
+            }
+        } else {
+            drop(erx);
+        }
+        let send = |ev: OwnedEv| -> bool {
+            match pool {
+                None => tx.send(ev).is_ok(),
+                Some(p) => {
+                    let r = match &ev {
+                        OwnedEv::Frame { frame, .. } if frame.get(4) == Some(&T_ACT) => p.submit(frame),
+                        _ => None,
+                    };
+                    etx.send((ev, r)).is_ok()
+                }
+            }
+        };
+        path_loop(o, path, tls, shared, &send, stop);
+        drop(etx);
+    });
+}
+
+fn path_loop(o: &Opts, path: usize, tls: &Arc<rustls::ClientConfig>, shared: &Shared, send: &dyn Fn(OwnedEv) -> bool, stop: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut backoff = Backoff::default();
+    while !stop.load(Relaxed) {
+        let t0 = Instant::now();
+        let end = transport(o, path, tls, shared, &mut |ev| {
+            let owned = match ev {
+                Ev::Hello { path, epoch, head, upstream } => OwnedEv::Hello { path, epoch, head, upstream },
+                Ev::Frame { path, frame, recv_ns, .. } => OwnedEv::Frame { path, frame: std::mem::take(frame), recv_ns, vf: None },
+            };
+            if !send(owned) || stop.load(Relaxed) {
+                return Flow::Stop(End::Done);
+            }
+            Flow::Go
+        });
+        let wait = backoff.wait(&end, t0.elapsed());
+        let tag = if o.paths.len() > 1 { format!("[path {}] ", path + 1) } else { String::new() };
+        match &end {
+            End::Retry(why) => log(&format!("{tag}disconnected: {why}; retrying in {} ms", wait.as_millis())),
+            End::Shed(_) => log(&format!("{tag}shed by the server for falling behind; retrying in {} ms", wait.as_millis())),
+            End::Refused(why, _) => log(&format!("{tag}{why}; retrying in {} ms", wait.as_millis())),
+            End::Busy(_) => log(&format!("{tag}server busy (session limit); retrying in {} ms", wait.as_millis())),
+            End::Done | End::Replaced => {}
+        }
+        let last = matches!(end, End::Replaced | End::Done);
+        if !send(OwnedEv::End { path, end }) || last {
+            return;
+        }
+        let until = Instant::now() + wait;
+        while Instant::now() < until && !stop.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(50).min(until.saturating_duration_since(Instant::now())));
+        }
+    }
+}
+
+/// The first bytes of a v1 server's JSON-lines reply.
+const V1_PREFIX: &[u8; 4] = b"{\"t\"";
+
+fn looks_like_v1(first: &[u8]) -> bool {
+    first.starts_with(V1_PREFIX)
+}
+
+/// Peek at what is buffered (up to 4 bytes) without consuming it. If a TLS
+/// record split the first 4 bytes, the prefix check simply does not match and
+/// a v1 reply then fails the frame-length check instead (a Retry, not a hang).
+trait PeekHead {
+    fn fill_buf_peek(&mut self) -> io::Result<Vec<u8>>;
+}
+
+impl<R: Read> PeekHead for BufReader<R> {
+    fn fill_buf_peek(&mut self) -> io::Result<Vec<u8>> {
+        use std::io::BufRead;
+        let b = self.fill_buf()?;
+        Ok(b[..b.len().min(4)].to_vec())
+    }
+}
+
+fn maybe_status(o: &Opts, st: &mut Stats, paths: &mut [PathSt], pos: &Pos, connected: bool) {
+    let since = *st.since.get_or_insert_with(Instant::now);
+    let el = since.elapsed();
+    if el < Duration::from_secs(o.status_secs) {
+        return;
+    }
+    let secs = el.as_secs_f64();
+    let ms = |x: Option<u64>| x.map(|v| format!("{:.2}", v as f64 / 1000.0)).unwrap_or_else(|| "-".into());
+    let (p50, p90, p99) = (pct(&mut st.lags, 0.5), pct(&mut st.lags, 0.9), pct(&mut st.lags, 0.99));
+    let (w50, w99) = (pct(&mut st.wire, 0.5), pct(&mut st.wire, 0.99));
+    let fmt = |x: Option<u64>| x.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+    let up = paths.iter().all(|p| !p.upstream_down);
+    let outages: u64 = paths.iter().map(|p| p.upstream_outages).sum();
+    let down_ms: u64 = paths.iter().map(|p| p.upstream_down_ms).sum();
+    let mut line = format!(
+        "status connected={} seq={} rec/s={:.1} MB/s={:.2} rx->here_ms p50={} p90={} p99={} send->here_ms p50={} p99={} gaps={} missing={} dups={} reconnects={} upstream={} upstream_outages={} upstream_down_ms={}",
+        connected as u8, fmt(pos.seq), st.records as f64 / secs, st.bytes as f64 / secs / 1e6,
+        ms(p50), ms(p90), ms(p99), ms(w50), ms(w99), st.gaps, st.missing, st.dups, st.reconnects,
+        up as u8, outages, down_ms
+    );
+    let mut j = serde_json::json!({
+        "ts": now_ms(), "connected": connected, "epoch": pos.epoch, "seq": pos.seq, "secs": secs,
+        "records": st.records, "bytes": st.bytes,
+        "lag_us_p50": p50, "lag_us_p90": p90, "lag_us_p99": p99, "lag_us_max": st.lags.last(),
+        "wire_us_p50": w50, "wire_us_p99": w99,
+        "gaps": st.gaps, "missing": st.missing, "dups": st.dups, "reconnects": st.reconnects,
+        "upstream": up as u8, "upstream_outages": outages, "upstream_down_ms": down_ms,
+    });
+    if o.per_action {
+        let (v50, v99) = (pct(&mut st.verify_us, 0.5), pct(&mut st.verify_us, 0.99));
+        let (r50, r95, r99) = (pct(&mut st.ready, 0.5), pct(&mut st.ready, 0.95), pct(&mut st.ready, 0.99));
+        line.push_str(&format!(" verified={} bad_sig={} unverifiable={} verify_us p50={} p99={} ready_ms p50={} p95={} p99={}",
+            st.verified, st.bad_sig, st.unverifiable, fmt(v50), fmt(v99), ms(r50), ms(r95), ms(r99)));
+        j["ready_us_p50"] = serde_json::json!(r50);
+        j["ready_us_p95"] = serde_json::json!(r95);
+        j["ready_us_p99"] = serde_json::json!(r99);
+        st.ready.clear();
+        j["verified"] = serde_json::json!(st.verified);
+        j["bad_sig"] = serde_json::json!(st.bad_sig);
+        j["unverifiable"] = serde_json::json!(st.unverifiable);
+        j["verify_us_p50"] = serde_json::json!(v50);
+        j["verify_us_p99"] = serde_json::json!(v99);
+        st.verify_us.clear();
+    }
+    if paths.len() > 1 {
+        let (f50, f95, f99) = (pct(&mut st.fleet, 0.5), pct(&mut st.fleet, 0.95), pct(&mut st.fleet, 0.99));
+        st.rx_delta.sort_unstable();
+        let d50 = st.rx_delta.get(st.rx_delta.len().saturating_sub(1) / 2).copied();
+        line.push_str(&format!(" fleet_ms p50={} p95={} p99={} single={} rx2-rx1_ms p50={}", ms(f50), ms(f95), ms(f99), st.single,
+            d50.map(|d| format!("{:.2}", d as f64 / 1000.0)).unwrap_or_else(|| "-".into())));
+        let mut pj = Vec::new();
+        for (i, p) in paths.iter_mut().enumerate() {
+            let share = if p.copies > 0 { 100.0 * p.firsts as f64 / (st.records.max(1)) as f64 } else { 0.0 };
+            let (l50, l99) = (pct(&mut p.loser_lag, 0.5), pct(&mut p.loser_lag, 0.99));
+            line.push_str(&format!(" p{}: seq={} copies={} first={} win%={:.1} late_ms p50={} p99={}", i + 1, fmt(p.pos.seq), p.copies, p.firsts, share, ms(l50), ms(l99)));
+            pj.push(serde_json::json!({"path": i + 1, "epoch": p.pos.epoch, "seq": p.pos.seq, "copies": p.copies, "firsts": p.firsts,
+                "win_pct": share, "late_us_p50": l50, "late_us_p99": l99, "firsts_total": p.firsts_total, "copies_total": p.copies_total,
+                "upstream": !p.upstream_down as u8}));
+            p.copies = 0;
+            p.firsts = 0;
+            p.loser_lag.clear();
+        }
+        j["paths"] = serde_json::json!(pj);
+        j["fleet_us_p50"] = serde_json::json!(f50);
+        j["fleet_us_p95"] = serde_json::json!(f95);
+        j["fleet_us_p99"] = serde_json::json!(f99);
+        j["single"] = serde_json::json!(st.single);
+        j["rx_delta_us_p50"] = serde_json::json!(d50);
+    }
+    log(&line);
+    if let Some(p) = &o.stats_file {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "{j}");
+        }
+    }
+    // interval counters reset; gap/dup/reconnect totals are cumulative
+    st.records = 0;
+    st.bytes = 0;
+    st.lags.clear();
+    st.wire.clear();
+    st.fleet.clear();
+    st.rx_delta.clear();
+    st.since = Some(Instant::now());
+}
+
+fn main() {
+    let o = parse_opts(std::env::args().collect());
+    // One process per output directory: held for the whole run, released by
+    // the kernel when the process exits (however it exits).
+    let _lock = o.out.as_ref().filter(|_| !o.stdout).map(|dir| {
+        if let Err(e) = fs::create_dir_all(dir) {
+            die(&format!("create {}: {e}", dir.display()));
+        }
+        let f = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE))
+            .unwrap_or_else(|e| die(&format!("open lock file in {}: {e}", dir.display())));
+        if f.try_lock().is_err() {
+            eprintln!("firstlight: another firstlight is already writing to {}", dir.display());
+            std::process::exit(2);
+        }
+        f
+    });
+    let tls: Vec<Arc<rustls::ClientConfig>> = o.paths.iter()
+        .map(|p| tls_config(p.fingerprints.clone(), o.ca_file.as_deref()).unwrap_or_else(|e| die(&format!("TLS setup: {e}"))))
+        .collect();
+    let mut sink = Sink::new(if o.stdout { None } else { o.out.clone() }, o.stdout, o.format);
+    let mut recovered = sink.recover().unwrap_or_else(|e| die_io("checkpoint recovery", e));
+    recovered.resize(o.paths.len(), Pos::default());
+    let two = o.paths.len() > 1;
+    // per-action: a bundle's records are deduplicated by (hash, index) even on
+    // one path (a reconnect replays a bundle the client had in part)
+    let mut seen = (two || o.per_action).then(Seen::default);
+    if let Some(s) = seen.as_mut() {
+        // a restart must not write again what the faster path already wrote
+        let now = now_ns();
+        for h in sink.keys_on_disk(SEEN_MAX / 2) {
+            s.map.insert(h, SeenE { first_path: 0, first_recv: now, rx: [1, 1], paired: true });
+            s.order.push_back((now, h));
+        }
+    }
+    let fan = o.unix.as_ref().map(|p| Fanout::listen(p).unwrap_or_else(|e| die(&format!("listen on {}: {e}", p.display()))));
+    let trace = o.trace.as_ref().map(|p| {
+        let f = OpenOptions::new().create(true).append(true).open(p).unwrap_or_else(|e| die(&format!("open {}: {e}", p.display())));
+        BufWriter::with_capacity(1 << 16, f)
+    });
+    let shared: Shared = Arc::new(Mutex::new(recovered.clone()));
+    let paths: Vec<PathSt> = recovered.iter().map(|p| PathSt { pos: *p, ..Default::default() }).collect();
+    let deadline = o.max_secs.map(|s| Instant::now() + Duration::from_secs(s));
+    let mut m = Merger { o: &o, sink, fan, trace, st: Stats::default(), paths, shared: shared.clone(), seen, last_save: Instant::now(), deadline, pre_vf: None };
+    let servers: Vec<&str> = o.paths.iter().map(|p| p.server.as_str()).collect();
+    let trust: Vec<&str> = o.paths.iter().map(|p| if !p.fingerprints.is_empty() { "pinned" } else if o.ca_file.is_some() { "ca-file" } else { "public-ca" }).collect();
+    log(&format!("firstlight {VERSION} (protocol v{}, {FORMAT}) starting; server {} (tls {}) out {}{}",
+        proto_for(o.filter.as_ref()), servers.join(" + "), trust.join(" + "),
+        if o.stdout { "<stdout>".to_string() } else { o.out.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "-".into()) },
+        o.filter.as_ref().map(|f| format!(" filter {f}")).unwrap_or_default()));
+
+    // per-action with verification: the threaded path (reader -> verify pool
+    // -> in-order emitter -> merger), on one path too
+    let pool = (o.per_action && o.verify).then(|| VerifyPool::start(verify_threads()));
+    if !two && pool.is_none() {
+        // one path: the merger runs inline on the reading thread (no hop)
+        let mut backoff = Backoff::default();
+        loop {
+            let t0 = Instant::now();
+            let end = transport(&o, 0, &tls[0], &shared, &mut |ev| m.handle(ev));
+            m.on_end(0, &end);
+            if end == End::Done {
+                let pos = m.paths[0].pos;
+                maybe_status(&o, &mut m.st, &mut m.paths, &pos, false);
+                log("max-secs reached; exiting");
+                return;
+            }
+            let wait = backoff.wait(&end, t0.elapsed());
+            match &end {
+                End::Retry(why) => log(&format!("disconnected: {why}; retrying in {} ms", wait.as_millis())),
+                End::Shed(_) => log(&format!("shed by the server for falling behind; retrying in {} ms", wait.as_millis())),
+                End::Refused(why, _) => log(&format!("{why}; retrying in {} ms", wait.as_millis())),
+                End::Busy(_) => log(&format!("server busy (session limit); retrying in {} ms", wait.as_millis())),
+                End::Done | End::Replaced => {}
+            }
+            if deadline.is_some_and(|d| Instant::now() + wait >= d) {
+                log("max-secs reached; exiting");
+                return;
+            }
+            std::thread::sleep(wait);
+        }
+    }
+
+    // two paths: a reader thread per path, the merger here
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    // bounded in frames: 16 x the server's 4 MiB record cap is the worst
+    // (per-action with verification adds VERIFY_QUEUE small ACT frames per
+    // path ahead of it; whole TX records there are rare)
+    // case (typically ~2 MB); a slow disk back-pressures both sockets
+    let (tx, rx) = sync_channel::<OwnedEv>(16);
+    std::thread::scope(|sc| {
+        for (i, t) in tls.iter().enumerate() {
+            let (o, shared, tx, stop, pool) = (&o, &shared, tx.clone(), &stop, pool.as_ref());
+            let _ = std::thread::Builder::new().name(format!("path{}", i + 1)).spawn_scoped(sc, move || path_thread(o, i, t, shared, &tx, stop, pool));
+        }
+        drop(tx);
+        let handle = |m: &mut Merger<'_>, ev: OwnedEv| -> bool {
+            match ev {
+                OwnedEv::Hello { path, epoch, head, upstream } => matches!(m.handle(Ev::Hello { path, epoch, head, upstream }), Flow::Go),
+                OwnedEv::Frame { path, mut frame, recv_ns, vf } => {
+                    m.pre_vf = vf;
+                    let go = matches!(m.handle(Ev::Frame { path, frame: &mut frame, recv_ns, more: true }), Flow::Go);
+                    // never carried over to another frame (a dropped dup leaves it unused)
+                    m.pre_vf = None;
+                    go
+                }
+                OwnedEv::End { path, end } => {
+                    m.on_end(path, &end);
+                    true
+                }
+            }
+        };
+        loop {
+            let go = match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ev) => {
+                    let mut go = handle(&mut m, ev);
+                    // drain what is already queued, then flush once
+                    while go {
+                        match rx.try_recv() {
+                            Ok(ev) => go = handle(&mut m, ev),
+                            Err(_) => break,
+                        }
+                    }
+                    go
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
+            };
+            m.after(false);
+            if !go || deadline.is_some_and(|d| Instant::now() >= d) {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                m.checkpoint();
+                let pos = m.paths[0].pos;
+                maybe_status(&o, &mut m.st, &mut m.paths, &pos, false);
+                log("max-secs reached; exiting");
+                // the readers may sit in a blocking read for up to the read
+                // timeout; everything durable is written, so leave now
+                std::process::exit(0);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn tx(flags: u8, seq: u64, rx_ns: u64, payload: &[u8]) -> Vec<u8> {
+        let mut v = ((TX_HDR - 4 + payload.len()) as u32).to_le_bytes().to_vec();
+        v.extend_from_slice(&[T_TX, flags]);
+        v.extend_from_slice(&3u16.to_le_bytes());
+        v.extend_from_slice(&seq.to_le_bytes());
+        v.extend_from_slice(&rx_ns.to_le_bytes());
+        v.extend_from_slice(&7u64.to_le_bytes());
+        v.extend_from_slice(&[9u8; 32]);
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[test]
+    fn actions_flag_builds_the_v4_filter_and_records_are_handled_like_tx() {
+        let f = parse_filter(Some("0"), Some("order"), true).unwrap().unwrap();
+        assert_eq!(f["mode"], "actions");
+        assert_eq!(proto_for(Some(&f)), PROTO_ACTIONS);
+        assert_eq!(proto_for(parse_filter(Some("0"), None, false).unwrap().as_ref()), PROTO_FILTER);
+        assert_eq!(proto_for(None), PROTO);
+        assert!(parse_filter(None, None, true).is_err(), "--actions alone is refused");
+        // an ACTS record: the TX header (type 0x03), never LZ4, written as is
+        let mut a = tx(0, 9, 1_795_000_000_000_000_000, &[4, 0, 1, 0, 3, 0, 0, 0, 1, 2, 3]);
+        a[4] = T_ACTS;
+        let h = tx_hdr(&a).unwrap();
+        assert_eq!(h.seq, 9);
+        assert_eq!(as_bundle_record(&a).unwrap(), a);
+        a[5] |= F_LZ4; // even if a server set it, an ACTS payload is not unpacked
+        assert_eq!(as_bundle_record(&a).unwrap(), a);
+    }
+
+    #[test]
+    fn filter_flags_build_the_v3_filter() {
+        assert_eq!(parse_filter(None, None, false).unwrap(), None);
+        let f = parse_filter(Some("0, 5"), Some("order,modify"), false).unwrap().unwrap();
+        assert_eq!(f, serde_json::json!({"mode": "bundle", "assets": [0, 5], "kinds": ["order", "modify"]}));
+        assert_eq!(parse_filter(Some("3"), None, false).unwrap().unwrap()["assets"], serde_json::json!([3]));
+        assert!(parse_filter(Some("btc"), None, false).is_err());
+        assert!(parse_filter(None, Some("or der"), false).is_err());
+        assert!(parse_filter(None, Some(","), false).is_err());
+    }
+
+    #[test]
+    fn checkpoint_carries_one_position_per_path_and_reads_v02_files() {
+        let dir = std::env::temp_dir().join(format!("hlml-2path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut s = Sink::new(Some(dir.clone()), false, Format::Frames);
+        let (a, b) = (Pos { epoch: 7, seq: Some(41) }, Pos { epoch: 9, seq: None });
+        s.write("20261121/20", &tx(0, 41, 1, b"x"), &[a, b]).unwrap();
+        s.checkpoint(&[a, b]).unwrap();
+        let st = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        assert_eq!(st.trim(), format!("7 41 20261121/20 {} 9 -", tx(0, 41, 1, b"x").len()));
+        assert_eq!(Sink::new(Some(dir.clone()), false, Format::Frames).recover().unwrap(), vec![a, b]);
+        // a one-path checkpoint reads too; 5 fields is malformed
+        fs::write(dir.join(STATE_FILE), "7 41 - 0\n").unwrap();
+        assert_eq!(Sink::new(Some(dir.clone()), false, Format::Frames).recover().unwrap(), vec![a]);
+        fs::write(dir.join(STATE_FILE), "7 41 - 0 9\n").unwrap();
+        assert!(Sink::new(Some(dir.clone()), false, Format::Frames).recover().is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn tx_h(flags: u8, seq: u64, rx_ns: u64, hash: u8, payload: &[u8]) -> Vec<u8> {
+        let mut f = tx(flags, seq, rx_ns, payload);
+        f[32..64].copy_from_slice(&[hash; 32]);
+        f
+    }
+
+    #[test]
+    fn a_restart_finds_the_hashes_already_on_disk() {
+        let dir = std::env::temp_dir().join(format!("hlml-seed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut s = Sink::new(Some(dir.clone()), false, Format::Frames);
+        let p = [Pos { epoch: 1, seq: None }];
+        s.write("20261121/19", &tx_h(0, 1, 1, 0xa1, b"one"), &p).unwrap();
+        s.write("20261121/20", &tx_h(0, 2, 1, 0xa2, &[7u8; 5000]), &p).unwrap();
+        s.write("20261121/20", &tx_h(0, 3, 1, 0xa3, b"three"), &p).unwrap();
+        s.checkpoint(&[Pos { epoch: 1, seq: Some(3) }]).unwrap();
+        let mut s2 = Sink::new(Some(dir.clone()), false, Format::Frames);
+        s2.recover().unwrap();
+        // a record the faster path wrote in the NEXT hour before the kill
+        OpenOptions::new().create(true).append(true).open(dir.join("frames/20261121/21")).unwrap().write_all(&tx_h(0, 4, 1, 0xa4, b"four")).unwrap();
+        let w = |b: u8| ([b; 32], WHOLE);
+        assert_eq!(s2.keys_on_disk(100), vec![w(0xa1), w(0xa2), w(0xa3), w(0xa4)], "previous hour, this one, the next");
+        assert_eq!(s2.keys_on_disk(2), vec![w(0xa3), w(0xa4)], "newest kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn opts(paths: usize, out: Option<PathBuf>, filter: Option<serde_json::Value>) -> Opts {
+        let pc = |i: usize| PathCfg { server: format!("127.0.0.1:{}", 1 + i), fingerprints: vec![[0; 32]], key: "k".into() };
+        Opts { instance: "i".into(), paths: (0..paths).map(pc).collect(), filter, per_action: false, verify: true, ca_file: None, out, format: Format::Frames, unix: None, stdout: false,
+            trace: None, status_secs: 3600, stats_file: None, max_secs: None }
+    }
+
+    fn merger<'a>(o: &'a Opts, dir: &Path) -> Merger<'a> {
+        let n = o.paths.len();
+        Merger { o, sink: Sink::new(Some(dir.to_path_buf()), false, Format::Frames), fan: None, trace: None, st: Stats::default(),
+            paths: (0..n).map(|_| PathSt::default()).collect(), shared: Arc::new(Mutex::new(vec![Pos::default(); n])),
+            seen: (n > 1).then(Seen::default), last_save: Instant::now(), deadline: None, pre_vf: None }
+    }
+
+    fn feed(m: &mut Merger<'_>, path: usize, f: Vec<u8>, recv_ns: u64) {
+        let mut f = f;
+        let _ = m.handle(Ev::Frame { path, frame: &mut f, recv_ns, more: false });
+    }
+
+    fn written(dir: &Path) -> Vec<TxHdr> {
+        let mut out = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for d in fs::read_dir(dir.join("frames")).into_iter().flatten().flatten() {
+            for f in fs::read_dir(d.path()).into_iter().flatten().flatten() {
+                files.push(f.path());
+            }
+        }
+        files.sort();
+        for p in files {
+            let b = fs::read(p).unwrap();
+            let mut r = &b[..];
+            let mut buf = Vec::new();
+            while read_frame(&mut r, &mut buf).is_ok() {
+                out.push(tx_hdr(&buf).unwrap());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn two_paths_write_the_first_copy_once_and_measure_the_loser() {
+        let dir = std::env::temp_dir().join(format!("hlml-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let o = opts(2, Some(dir.clone()), None);
+        let mut m = merger(&o, &dir);
+        let rx = now_ns() - 1_000_000_000;
+        let _ = m.handle(Ev::Hello { path: 0, epoch: 100, head: Some(9), upstream: Some(1) });
+        let _ = m.handle(Ev::Hello { path: 1, epoch: 200, head: Some(49), upstream: Some(1) });
+        // A: path 1 first, path 2 3 ms later (its server saw it 1 ms later)
+        feed(&mut m, 0, tx_h(0, 10, rx, 0xaa, b"A"), rx + 2_000_000);
+        feed(&mut m, 1, tx_h(0, 50, rx + 1_000_000, 0xaa, b"A"), rx + 5_000_000);
+        // B: path 2 first; path 1's copy comes later
+        feed(&mut m, 1, tx_h(0, 51, rx + 10_000_000, 0xbb, b"B"), rx + 11_000_000);
+        feed(&mut m, 0, tx_h(0, 11, rx + 9_000_000, 0xbb, b"B"), rx + 12_000_000);
+        // C: only path 1
+        feed(&mut m, 0, tx_h(0, 12, rx + 20_000_000, 0xcc, b"C"), rx + 21_000_000);
+        m.sink.flush().unwrap();
+        let w = written(&dir);
+        assert_eq!(w.iter().map(|h| h.hash[0]).collect::<Vec<_>>()[..3], [0xaa, 0xbb, 0xcc], "each bundle once");
+        assert_eq!(w[1].flags & F_PATH2, F_PATH2, "B came from path 2 and is marked");
+        assert_eq!(w[0].flags & F_PATH2, 0);
+        assert_eq!((m.paths[0].firsts, m.paths[1].firsts, m.paths[0].copies, m.paths[1].copies), (2, 1, 3, 2));
+        assert_eq!(m.paths[0].firsts_total, 2);
+        assert_eq!(m.paths[1].loser_lag, vec![3_000], "path 2's copy of A was 3 ms late");
+        assert_eq!(m.paths[0].loser_lag, vec![1_000], "path 1's copy of B was 1 ms late");
+        // earliest sighting: A first here at rx+2ms vs the earlier server rx (path 1) = 2 ms;
+        // B: first here rx+11ms vs the earlier rx (path 1's, rx+9ms) = 2 ms
+        assert_eq!(m.st.fleet, vec![2_000, 2_000]);
+        assert_eq!(m.st.rx_delta, vec![1_000, 1_000]);
+        assert_eq!((m.paths[0].pos.seq, m.paths[1].pos.seq), (Some(12), Some(51)), "both positions advance, dup copies included");
+        // near an hour boundary a record stamped in the older hour goes to the
+        // newest hour file already open (no flip-flop)
+        let next_h = (rx / 3_600_000_000_000 + 1) * 3_600_000_000_000;
+        feed(&mut m, 0, tx_h(0, 13, next_h + 1_000, 0xdd, b"D"), rx + 30_000_000);
+        feed(&mut m, 1, tx_h(0, 52, next_h - 1_000, 0xee, b"E"), rx + 31_000_000);
+        assert_eq!(m.sink.cur, hour_of(next_h), "E stayed in the newer file");
+        // but a record two hours older keeps its own hour (no unbounded pull)
+        feed(&mut m, 1, tx_h(0, 53, next_h - 7_200_000_000_000, 0xef, b"F"), rx + 32_000_000);
+        assert_eq!(m.sink.cur, hour_of(next_h - 7_200_000_000_000));
+        m.sink.flush().unwrap();
+        let w = written(&dir);
+        let mut got: Vec<u8> = w.iter().map(|h| h.hash[0]).collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xef]);
+        // C pairs never: counted as one-path after PAIR_WAIT
+        m.expire_seen(rx + 21_000_000 + PAIR_WAIT.as_nanos() as u64 + 1);
+        assert!(m.seen.as_ref().unwrap().map.contains_key(&([0xaa; 32], WHOLE)), "hashes are kept past PAIR_WAIT (late copies are still dropped)");
+        assert_eq!(m.st.single, 1);
+        assert_eq!(m.st.gaps, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_filtered_stream_skips_seqs_without_gaps_and_resumes_from_the_heartbeat() {
+        let dir = std::env::temp_dir().join(format!("hlml-filt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let o = opts(1, Some(dir.clone()), parse_filter(Some("0"), None, false).unwrap());
+        let mut m = merger(&o, &dir);
+        let _ = m.handle(Ev::Hello { path: 0, epoch: 5, head: Some(100), upstream: Some(1) });
+        feed(&mut m, 0, tx_h(0, 104, 1, 1, b"x"), 2);
+        feed(&mut m, 0, tx_h(0, 190, 1, 2, b"y"), 2);
+        assert_eq!((m.st.gaps, m.st.missing), (0, 0), "filtered skips are not losses");
+        let mut hb = br#"{"t":"hb","seq":250,"head":250,"ms":1,"upstream":1}"#.to_vec();
+        let mut f = ((4 + hb.len()) as u32).to_le_bytes().to_vec();
+        f.extend_from_slice(&[T_CTL, 0, 0, 0]);
+        f.append(&mut hb);
+        feed(&mut m, 0, f, 3);
+        assert_eq!(m.paths[0].pos.seq, Some(250), "resume from the last seq the server scanned");
+        assert_eq!(shared_get(&m.shared, 0).seq, Some(250));
+        // unfiltered: the same skip is an unannounced gap
+        let o2 = opts(1, Some(dir.clone()), None);
+        let mut m2 = merger(&o2, &dir);
+        let _ = m2.handle(Ev::Hello { path: 0, epoch: 5, head: Some(100), upstream: Some(1) });
+        feed(&mut m2, 0, tx_h(0, 104, 1, 3, b"x"), 2);
+        assert_eq!((m2.st.gaps, m2.st.missing), (1, 3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A signed ACT record whose signature recovers (key 7).
+    fn signed_act(flags: u8, index: u16, seq: u64, hash: u8) -> Vec<u8> {
+        use k256::ecdsa::SigningKey;
+        let action = b"\x82\xa4type\xa4noop\xa5nonce\x01";
+        let d = peraction::l1_digest(&peraction::connection_id(action, 9, None, None));
+        let (sig, rid) = SigningKey::from_slice(&[7u8; 32]).unwrap().sign_prehash_recoverable(&d).unwrap();
+        let b = sig.to_bytes();
+        peraction::tests::act_frame(flags | peraction::F_SIGNED, index, seq, [hash; 32], 9, None, None, b[..32].try_into().unwrap(), b[32..].try_into().unwrap(), 27 + rid.to_byte(), action)
+    }
+
+    #[test]
+    fn per_action_records_move_the_position_on_last_dedup_a_replay_by_index_and_verify() {
+        let dir = std::env::temp_dir().join(format!("hlml-peract-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut o = opts(1, Some(dir.clone()), Some(serde_json::json!({"mode": "per_action", "assets": [0]})));
+        o.per_action = true;
+        o.format = Format::Json;
+        assert_eq!(proto_for(o.filter.as_ref()), PROTO_ACTIONS);
+        let mut m = merger(&o, &dir);
+        m.sink = Sink::new(Some(dir.clone()), false, Format::Json);
+        m.seen = Some(Seen::default());
+        let _ = m.handle(Ev::Hello { path: 0, epoch: 5, head: Some(3), upstream: None });
+        let last = peraction::F_LAST;
+        feed(&mut m, 0, signed_act(0, 1, 10, 0xb1), now_ns());
+        assert_eq!((m.paths[0].pos.seq, m.paths[0].partial), (Some(3), Some(10)), "the position waits for the bundle's last record");
+        feed(&mut m, 0, signed_act(last, 3, 10, 0xb1), now_ns());
+        assert_eq!((m.paths[0].pos.seq, m.paths[0].partial), (Some(10), None));
+        // a reconnect mid-bundle replays it from its first record: written once
+        feed(&mut m, 0, signed_act(0, 0, 12, 0xb2), now_ns());
+        m.on_end(0, &End::Retry("x".into()));
+        let _ = m.handle(Ev::Hello { path: 0, epoch: 5, head: Some(12), upstream: None });
+        feed(&mut m, 0, signed_act(0, 0, 12, 0xb2), now_ns());
+        let mut bad = signed_act(last, 2, 12, 0xb2);
+        bad[108..140].copy_from_slice(&[0u8; 32]);
+        feed(&mut m, 0, bad, now_ns());
+        m.sink.flush().unwrap();
+        let text: String = fs::read_dir(dir.join("json")).unwrap().flatten().flat_map(|d| fs::read_dir(d.path()).unwrap().flatten())
+            .map(|f| fs::read_to_string(f.path()).unwrap()).collect();
+        let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let got: Vec<(u64, u64, &str)> = lines.iter().map(|j| (j["seq"].as_u64().unwrap(), j["idx"].as_u64().unwrap(), j["verify"].as_str().unwrap())).collect();
+        assert_eq!(got, vec![(10, 1, "ok"), (10, 3, "ok"), (12, 0, "ok"), (12, 2, "bad_signature")]);
+        assert_eq!(lines[0]["signer"], lines[1]["signer"]);
+        assert_eq!(lines[0]["action"]["type"], "noop");
+        assert_eq!((m.st.verified, m.st.bad_sig, m.paths[0].pos.seq), (3, 1, Some(12)));
+        assert_eq!(m.st.dups, 0, "the replayed action is a copy, not a seq dup");
+        // a restart seeds (hash, index) from the json files (up to the last
+        // checkpoint, taken here at a bundle boundary)
+        m.checkpoint();
+        let mut s2 = Sink::new(Some(dir.clone()), false, Format::Json);
+        s2.recover().unwrap();
+        let keys = s2.keys_on_disk(100);
+        assert!(keys.contains(&([0xb2; 32], 0)) && keys.contains(&([0xb1; 32], 3)), "{keys:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_paths_keep_the_first_copy_of_each_action_and_msgpack_output_seeds_a_restart() {
+        let dir = std::env::temp_dir().join(format!("hlml-peract2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut o = opts(2, Some(dir.clone()), Some(serde_json::json!({"mode": "per_action", "assets": [0]})));
+        o.per_action = true;
+        o.format = Format::Msgpack;
+        let mut m = merger(&o, &dir);
+        m.sink = Sink::new(Some(dir.clone()), false, Format::Msgpack);
+        for p in 0..2 {
+            let _ = m.handle(Ev::Hello { path: p, epoch: 5, head: Some(3), upstream: None });
+        }
+        let last = peraction::F_LAST;
+        feed(&mut m, 0, signed_act(0, 0, 10, 0xc1), now_ns());
+        feed(&mut m, 1, signed_act(0, 0, 10, 0xc1), now_ns());
+        feed(&mut m, 1, signed_act(last, 4, 10, 0xc1), now_ns());
+        feed(&mut m, 0, signed_act(last, 4, 10, 0xc1), now_ns());
+        assert_eq!((m.st.records, m.paths[0].firsts_total, m.paths[1].firsts_total), (2, 1, 1), "each (hash, index) written once, by its first path");
+        assert_eq!((m.paths[0].pos.seq, m.paths[1].pos.seq), (Some(10), Some(10)));
+        m.checkpoint();
+        let mut s2 = Sink::new(Some(dir.clone()), false, Format::Msgpack);
+        s2.recover().unwrap();
+        let mut keys = s2.keys_on_disk(100);
+        keys.sort();
+        assert_eq!(keys, vec![([0xc1; 32], 0), ([0xc1; 32], 4)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_action_flags_build_the_filter() {
+        let f = parse_filter_mode(Some("0"), Some("order"), "per_action").unwrap().unwrap();
+        assert_eq!((f["mode"].as_str(), proto_for(Some(&f))), (Some("per_action"), PROTO_ACTIONS));
+        assert!(parse_filter_mode(None, None, "per_action").unwrap_err().contains("--per-action"));
+    }
+
+    #[test]
+    fn hour_validation() {
+        assert!(valid_hour("20261023/0"));
+        assert!(valid_hour("20261023/23"));
+        assert!(!valid_hour("20261023/24"));
+        assert!(!valid_hour("../../etc/x"));
+        assert!(!valid_hour("20261023/../1"));
+        assert!(!valid_hour("2026102/1"));
+    }
+
+    #[test]
+    fn previous_hour_crosses_days_months_and_years() {
+        assert_eq!(prev_hour("20261121/20").as_deref(), Some("20261121/19"));
+        assert_eq!(prev_hour("20261121/0").as_deref(), Some("20261120/23"));
+        assert_eq!(prev_hour("20261201/0").as_deref(), Some("20261130/23"));
+        assert_eq!(prev_hour("20270101/0").as_deref(), Some("20261231/23"));
+        assert_eq!(prev_hour("20280301/0").as_deref(), Some("20280229/23"), "leap year");
+        assert_eq!(prev_hour("../x"), None);
+        assert_eq!(next_hour("20261231/23").as_deref(), Some("20270101/0"));
+        assert_eq!(next_hour("20261121/9").as_deref(), Some("20261121/10"));
+    }
+
+    #[test]
+    fn time_formatting() {
+        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc(1_792_700_976), "2026-10-22T20:29:36Z");
+        assert_eq!(hour_of(1_792_700_976_000_000_000), "20261022/20");
+        assert_eq!(hour_of(1_792_627_200_000_000_000), "20261022/0", "hour not padded");
+    }
+
+    #[test]
+    fn fingerprint_parsing() {
+        let h = "ab".repeat(32);
+        assert_eq!(parse_hex32(&h), Some([0xab; 32]));
+        let colon: Vec<String> = (0..32).map(|_| "AB".to_string()).collect();
+        assert_eq!(parse_hex32(&colon.join(":")), Some([0xab; 32]));
+        assert_eq!(parse_hex32("abcd"), None);
+    }
+
+    #[test]
+    fn header_parsing() {
+        let f = tx(F_LZ4, 42, 5, b"xyz");
+        assert_eq!(tx_hdr(&f), Some(TxHdr { flags: F_LZ4, actions: 3, seq: 42, rx_ns: 5, tx_ns: 7, hash: [9; 32] }));
+        assert_eq!(tx_hdr(&f[..63]), None);
+        let mut r = &f[..];
+        let mut buf = Vec::new();
+        read_frame(&mut r, &mut buf).unwrap();
+        assert_eq!(buf, f);
+        let mut bad: &[u8] = &[0xff, 0xff, 0xff, 0x7f];
+        assert!(read_frame(&mut bad, &mut buf).is_err(), "absurd length refused");
+    }
+
+    #[test]
+    fn bundle_records_strip_lz4_and_the_payload_prefix() {
+        let bundle: Vec<u8> = (0..3000u32).map(|i| (i % 7) as u8).collect();
+        let mut p = vec![1u8, 0xfb];
+        p.extend_from_slice(&(bundle.len() as u16).to_le_bytes());
+        p.extend_from_slice(&bundle);
+        let mut body = (p.len() as u32).to_le_bytes().to_vec();
+        body.extend_from_slice(&lz4_flex::block::compress(&p));
+        let f = tx(F_LZ4, 1, 2, &body);
+        let b = as_bundle_record(&f).unwrap();
+        let h = tx_hdr(&b).unwrap();
+        assert_eq!(h.flags & F_LZ4, 0);
+        assert_eq!(h.seq, 1);
+        assert_eq!(&b[TX_HDR..], &bundle[..]);
+        assert_eq!(u32::from_le_bytes(b[..4].try_into().unwrap()) as usize, b.len() - 4);
+        // raw frames pass through unchanged
+        let raw = tx(0, 2, 2, &bundle);
+        assert_eq!(as_bundle_record(&raw).unwrap(), raw);
+        // a corrupt LZ4 payload is an error, not a panic
+        let mut bad = f.clone();
+        let n = bad.len();
+        bad[n - 1] ^= 0xff;
+        bad.truncate(n - 5);
+        let blen = (bad.len() - 4) as u32;
+        bad[..4].copy_from_slice(&blen.to_le_bytes());
+        assert!(as_bundle_record(&bad).is_err());
+    }
+
+    #[test]
+    fn retry_has_a_floor_and_backs_off_on_repeated_sheds() {
+        // jitter pinned to x1.0 so the schedule itself is checked
+        let mut b = Backoff::with_rand(Box::new(|| 0.5));
+        let short = Duration::from_secs(2);
+        // a shed with no server floor still waits at least 1 s
+        assert_eq!(b.wait(&End::Shed(None), short), Duration::from_secs(1));
+        assert_eq!(b.wait(&End::Shed(Some(1000)), short), Duration::from_secs(2));
+        assert_eq!(b.wait(&End::Shed(Some(1000)), short), Duration::from_secs(4));
+        for _ in 0..10 {
+            b.wait(&End::Retry("x".into()), short);
+        }
+        assert_eq!(b.wait(&End::Retry("x".into()), short), RETRY_MAX);
+        // a session that lasted resets the backoff
+        assert_eq!(b.wait(&End::Retry("x".into()), Duration::from_secs(61)), RETRY_FLOOR);
+        // hard refusals wait at least a minute, or the server's floor if longer
+        assert_eq!(b.wait(&End::Refused("bad_auth".into(), Some(5000)), short), Duration::from_secs(60));
+        assert_eq!(b.wait(&End::Refused("k".into(), Some(120_000)), short), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn busy_retries_from_the_server_floor_with_a_capped_backoff() {
+        let mut b = Backoff::with_rand(Box::new(|| 0.5));
+        let short = Duration::from_secs(2);
+        // the server says 5 s: the first retry is 5 s, not a minute
+        assert_eq!(b.wait(&End::Busy(Some(5000)), short), Duration::from_secs(5));
+        let mut last = Duration::ZERO;
+        for _ in 0..10 {
+            last = b.wait(&End::Busy(Some(5000)), short);
+            assert!(last <= RETRY_MAX, "capped: {last:?}");
+        }
+        assert_eq!(last, RETRY_MAX);
+        assert!(RETRY_MAX < Duration::from_secs(60), "well inside the ~60 s resume ring");
+    }
+
+    #[test]
+    fn backoff_has_full_jitter_but_never_goes_under_a_floor() {
+        // extremes of the jitter: x0.5 and x1.5
+        let mut lo = Backoff::with_rand(Box::new(|| 0.0));
+        let mut hi = Backoff::with_rand(Box::new(|| 0.999_999));
+        let short = Duration::from_secs(2);
+        for _ in 0..3 {
+            lo.wait(&End::Retry("x".into()), short);
+            hi.wait(&End::Retry("x".into()), short);
+        }
+        // the 4th retry's base is 8 s
+        assert_eq!(lo.wait(&End::Retry("x".into()), short), Duration::from_secs(4));
+        assert!(hi.wait(&End::Retry("x".into()), short) > Duration::from_millis(11_990));
+        // x0.5 of the 1 s base is still the 1 s floor; of a server floor, the floor
+        assert_eq!(Backoff::with_rand(Box::new(|| 0.0)).wait(&End::Retry("x".into()), short), RETRY_FLOOR);
+        assert_eq!(Backoff::with_rand(Box::new(|| 0.0)).wait(&End::Busy(Some(5000)), short), Duration::from_secs(5));
+        assert_eq!(Backoff::with_rand(Box::new(|| 0.0)).wait(&End::Refused("k".into(), None), short), REFUSED_FLOOR);
+        // the real source spreads clients out
+        // about half the draws land on the floor (x0.5..x1.0 of a base equal
+        // to it), so draw enough that "several distinct" is not a coin flip
+        // (20 draws failed ~0.6 % of runs)
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..80 {
+            seen.insert(Backoff::default().wait(&End::Shed(Some(4000)), short).as_millis());
+        }
+        assert!(seen.len() > 5, "jittered waits differ: {seen:?}");
+    }
+
+    #[test]
+    fn server_host_and_tls_name() {
+        assert_eq!(host_of("mempool.example.com:443"), Some("mempool.example.com"));
+        assert_eq!(host_of("192.0.2.10:9000"), Some("192.0.2.10"));
+        assert_eq!(host_of("[2001:db8::1]:9000"), Some("2001:db8::1"));
+        for bad in ["example.com", "example.com:", ":443", "example.com:99999", "[::1]", "[::1]9000", "2001:db8::1", "[example.com]:443"] {
+            assert_eq!(host_of(bad), None, "{bad}");
+        }
+        assert!(matches!(tls_name("mempool.example.com:443").unwrap(), ServerName::DnsName(d) if d.as_ref() == "mempool.example.com"));
+        assert!(matches!(tls_name("192.0.2.10:9000").unwrap(), ServerName::IpAddress(_)));
+        assert!(matches!(tls_name("[2001:db8::1]:9000").unwrap(), ServerName::IpAddress(_)));
+        assert!(tls_name("bad_host!:1").is_err());
+        let path = |server: &str, pinned: bool| PathCfg { server: server.into(), fingerprints: if pinned { vec![[1; 32]] } else { Vec::new() }, key: "k".into() };
+        let dns = |n: ServerName<'static>| match n {
+            ServerName::DnsName(d) => d.as_ref().to_string(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(dns(sni_for(&path("mempool.example.com:443", true)).unwrap()), PINNED_SNI, "pinned: the fixed name, whatever --server is");
+        assert_eq!(dns(sni_for(&path("192.0.2.10:443", true)).unwrap()), PINNED_SNI);
+        assert_eq!(dns(sni_for(&path("mempool.example.com:443", false)).unwrap()), "mempool.example.com", "CA mode: the hostname");
+        assert!(matches!(sni_for(&path("192.0.2.10:443", false)).unwrap(), ServerName::IpAddress(_)), "CA mode, an IP: no SNI");
+    }
+
+    #[test]
+    fn ca_mode_uses_the_built_in_roots_or_a_pem_file() {
+        assert!(ca_roots(None).unwrap().len() > 100, "the Mozilla set is compiled in");
+        let dir = std::env::temp_dir().join(format!("hlml-ca-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.pem");
+        fs::write(&empty, "not a certificate\n").unwrap();
+        assert!(ca_roots(Some(&empty)).unwrap_err().contains("no CA certificate"));
+        assert!(ca_roots(Some(&dir.join("missing.pem"))).is_err());
+        assert!(tls_config(Vec::new(), None).is_ok(), "CA mode");
+        assert!(tls_config(vec![[1; 32]], None).is_ok(), "pinned");
+        assert!(tls_config(Vec::new(), Some(&empty)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fingerprints_accept_a_list_for_rotation() {
+        let a = "ab".repeat(32);
+        let b = "cd".repeat(32);
+        assert_eq!(parse_fingerprints(&a).unwrap().len(), 1);
+        let v = parse_fingerprints(&format!("{a}, {b}")).unwrap();
+        assert_eq!((v[0][0], v[1][0]), (0xab, 0xcd));
+        assert!(parse_fingerprints(&format!("{a},zz")).is_none());
+        assert!(parse_fingerprints("").is_none());
+    }
+
+    #[test]
+    fn upstream_control_messages_parse() {
+        let c = parse_ctl(br#"{"t":"upstream","state":"up","at_ms":1700000000000,"down_ms":1500,"after_seq":41}"#).unwrap();
+        assert_eq!((c.t.as_str(), c.state.as_deref(), c.down_ms, c.after_seq), ("upstream", Some("up"), Some(1500), Some(41)));
+        let c = parse_ctl(br#"{"t":"hb","seq":3,"head":3,"ms":1,"upstream":0,"last_frame_ms":null}"#).unwrap();
+        assert_eq!(c.upstream, Some(0));
+    }
+
+    #[test]
+    fn v1_detection_needs_the_whole_prefix() {
+        // a v2 hello of length 123 starts with 0x7b = '{'
+        assert!(!looks_like_v1(&[0x7b, 0, 0, 0]));
+        assert!(!looks_like_v1(&[0x7b]));
+        assert!(looks_like_v1(br#"{"t":"error"}"#));
+        // read as a v2 length the v1 prefix is far over MAX_FRAME
+        assert!(u32::from_le_bytes(*V1_PREFIX) as usize > MAX_FRAME);
+    }
+
+    #[test]
+    fn control_messages_parse() {
+        let c = parse_ctl(br#"{"t":"hello","v":2,"format":"mpx1","epoch":5,"label":"a\"b","head":3}"#).unwrap();
+        assert_eq!((c.t.as_str(), c.v, c.format.as_deref(), c.epoch, c.label.as_deref(), c.head), ("hello", Some(2), Some("mpx1"), Some(5), Some("a\"b"), Some(3)));
+        let c = parse_ctl(br#"{"t":"bye","reason":"shed","retry_ms":1000}"#).unwrap();
+        assert_eq!((c.reason.as_deref(), c.retry_ms), (Some("shed"), Some(1000)));
+        assert!(parse_ctl(b"nope").is_none());
+    }
+
+    #[test]
+    fn output_dir_lock_is_exclusive() {
+        let dir = std::env::temp_dir().join(format!("hlml-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let a = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE)).unwrap();
+        a.try_lock().unwrap();
+        let b = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE)).unwrap();
+        assert!(b.try_lock().is_err(), "a second process must not get the output dir");
+        drop(a);
+        assert!(b.try_lock().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_checkpoint_is_an_error_not_a_fresh_start() {
+        let dir = std::env::temp_dir().join(format!("hlml-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut s = Sink::new(Some(dir.clone()), false, Format::Frames);
+        assert_eq!(s.recover().unwrap(), vec![Pos::default()], "missing = fresh");
+        for bad in ["garbage", "9 x 20261023/7 0", "9 41", "9 41 ../x 0", "\u{0}"] {
+            fs::write(dir.join(STATE_FILE), bad).unwrap();
+            assert!(s.recover().is_err(), "{bad:?} must not be read as a fresh start");
+        }
+        fs::write(dir.join(STATE_FILE), "9 - - 0\n").unwrap();
+        assert_eq!(s.recover().unwrap(), vec![Pos { epoch: 9, seq: None }]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_and_crash_recovery_cut_unacknowledged_bytes() {
+        let dir = std::env::temp_dir().join(format!("hlml-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut s = Sink::new(Some(dir.clone()), false, Format::Frames);
+        let f1 = tx(0, 41, 1, b"one");
+        let p0 = Pos { epoch: 9, seq: None };
+        s.write("20261023/7", &f1, &[p0]).unwrap();
+        let p1 = Pos { epoch: 9, seq: Some(41) };
+        s.checkpoint(&[p1]).unwrap();
+        // written after the checkpoint, then a kill mid-frame
+        s.write("20261023/7", &tx(0, 42, 1, b"two"), &[p1]).unwrap();
+        s.flush().unwrap();
+        OpenOptions::new().append(true).open(dir.join("frames/20261023/7")).unwrap().write_all(&tx(0, 43, 1, b"three")[..20]).unwrap();
+        drop(s);
+        let mut s2 = Sink::new(Some(dir.clone()), false, Format::Frames);
+        assert_eq!(s2.recover().unwrap(), vec![p1]);
+        assert_eq!(fs::read(dir.join("frames/20261023/7")).unwrap(), f1);
+        // an hour rollover checkpoints the old file, then names the new one
+        s2.write("20261023/7", &tx(0, 42, 1, b"two"), &[p1]).unwrap();
+        let p2 = Pos { epoch: 9, seq: Some(42) };
+        s2.write("20261023/8", &tx(0, 43, 1, b"three"), &[p2]).unwrap();
+        let st = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        assert_eq!(st.trim(), "9 42 20261023/8 0");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

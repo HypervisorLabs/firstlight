@@ -1,0 +1,16 @@
+# A systemd user unit (README "Run it as a service"). Edit the --server line
+# for a server other than mempool.hypervisor.gg.
+[Unit]
+Description=Firstlight mempool stream client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/firstlight --server mempool.hypervisor.gg:4611 --key-file %h/.config/firstlight/key --out %h/firstlight --status-secs 60
+Restart=always
+RestartSec=5
+# 3 = another client took over this API key: do not fight it
+RestartPreventExitStatus=3
+
+[Install]
+WantedBy=default.target

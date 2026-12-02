@@ -1,0 +1,7 @@
+# gitleaks: the default rules, plus one known false positive.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "test-only fixture key, public on purpose (tests/fixtures/README.md)"
+paths = ['''tests/fixtures/server\.key''']

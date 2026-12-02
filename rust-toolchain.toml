@@ -1,0 +1,6 @@
+# Pinned so a release build is reproducible (README "Reproducible builds").
+[toolchain]
+channel = "1.97.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-unknown-linux-musl"]
