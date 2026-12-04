@@ -301,7 +301,7 @@ All integers are little-endian.
 | offset | size | field |
 |---|---|---|
 | 0 | 4 | length of the rest of the frame |
-| 4 | 1 | type: `0x01` record, `0x02` control (JSON follows at offset 8), `0x03` per-action record (`--actions`), `0x04` one-action record (`--per-action`) |
+| 4 | 1 | type: `0x01` record, `0x02` control (JSON follows at offset 8), `0x03` multi-action record (`--actions`), `0x04` one-action record (`--per-action`) |
 | 5 | 1 | flags: bit 0 = arrived inline in a block (else as a standalone mempool tx); bit 1 = payload is LZ4; bit 2 = set by this client only: the second path delivered it |
 | 6 | 2 | signed actions in the bundle (saturating) |
 | 8 | 8 | seq |
@@ -316,7 +316,7 @@ decompresses to `0x01`, a length, then the bundle. The length is 1 byte up to
 is the bundle itself. `--format bundles` writes every record uncompressed.
 Readers skip unknown frame types and unknown control messages.
 
-**Per-action record (type `0x03`, `--actions`).** The same 64-byte header (bit
+**Multi-action record (type `0x03`, `--actions`).** The same 64-byte header (bit
 1 of the flags is never set; offset 6 counts the actions in THIS record),
 then:
 
