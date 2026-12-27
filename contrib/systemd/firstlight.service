@@ -1,0 +1,21 @@
+# A systemd user unit (README "Run it as a service"). Replace the whole
+# ExecStart line with the command that worked for you, with full paths (%h is
+# your home folder). A service does not see what you set with `export`.
+[Unit]
+Description=Firstlight mempool stream client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# (received no fingerprint with your key? then delete --fingerprint 64-HEX)
+ExecStart=/usr/local/bin/firstlight --server HOST:PORT --fingerprint 64-HEX --key-file %h/.config/firstlight/key --out %h/firstlight --status-secs 60
+Restart=always
+RestartSec=5
+# Both need you, a restart does not help:
+# 2 = a wrong option, or a file or filter that cannot be used (a filter that has
+#     worked in this --out folder is tried again)
+# 3 = other clients use this key, more than it allows: do not fight them
+RestartPreventExitStatus=2 3
+
+[Install]
+WantedBy=default.target
